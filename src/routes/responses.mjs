@@ -384,6 +384,8 @@ export function responsesRoutes(ctx) {
         parallelToolCalls: body.parallel_tool_calls !== false,
         responseFormat,
         stop: [],
+        reasoningEffort: body.reasoning?.effort,
+        thinkingEffort: body.thinking_effort,
       });
 
       const responseId = id('resp', 24);

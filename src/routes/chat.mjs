@@ -175,6 +175,8 @@ export function chatRoutes(ctx) {
           parallelToolCalls: body.parallel_tool_calls !== false,
           responseFormat: body.response_format ?? null,
           stop: parseStop(body.stop),
+          reasoningEffort: body.reasoning_effort,
+          thinkingEffort: body.thinking_effort,
         });
 
         const id = `chatcmpl-${randomId(12)}`;
@@ -250,6 +252,8 @@ export function chatRoutes(ctx) {
           parallelToolCalls: body.parallel_tool_calls !== false,
           responseFormat: body.response_format ?? null,
           stop: parseStop(body.stop),
+          reasoningEffort: body.reasoning_effort,
+          thinkingEffort: body.thinking_effort,
         });
 
         const id = `cmpl-${randomId(12)}`;

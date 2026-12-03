@@ -372,6 +372,7 @@ export async function runCompletion(options) {
     tools = [],
     toolChoice = 'auto',
     stop = [],
+    thinkingEffort = null,
     signal,
     timeoutMs = 300000,
     onText,
@@ -487,6 +488,7 @@ export async function runCompletion(options) {
         attachments: preparedAttachments,
         signal: composed,
         proxy,
+        thinkingEffort,
       })) {
         state.apply(event);
         flush();

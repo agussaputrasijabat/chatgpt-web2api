@@ -31,7 +31,19 @@ function list(name) {
 
 const CURATED_MODELS = new Set([
   'auto',
+  'gpt-6-2',
+  'gpt-6-2-instant',
+  'gpt-6-2-thinking',
   'gpt-6',
+  'gpt-6-instant',
+  'gpt-6-thinking',
+  'gpt-6-mini',
+  'gpt-6-t-mini',
+  'gpt-5-6',
+  'gpt-5-6-instant',
+  'gpt-5-6-thinking',
+  'gpt-5-6-mini',
+  'gpt-5-6-t-mini',
   'gpt-5',
   'gpt-5-1',
   'gpt-5-1-thinking',
@@ -46,6 +58,12 @@ const CURATED_MODELS = new Set([
 ]);
 
 const MODEL_ALIASES = {
+  'gpt-6.2': 'gpt-6-2',
+  'gpt-6.2-instant': 'gpt-6-2-instant',
+  'gpt-6.2-thinking': 'gpt-6-2-thinking',
+  'gpt-5.6': 'gpt-5-6',
+  'gpt-5.6-instant': 'gpt-5-6-instant',
+  'gpt-5.6-thinking': 'gpt-5-6-thinking',
   'gpt-5.1': 'gpt-5-1',
   'gpt-5.1-thinking': 'gpt-5-1-thinking',
   'gpt-5.1-mini': 'gpt-5-mini',

@@ -3,6 +3,14 @@ import { buildConversation } from './messages.mjs';
 import { normalizeFunctions, normalizeTools, parseToolChoice, toolsPrompt } from './tools.mjs';
 import { runCompletion } from './completion.mjs';
 
+export function mapReasoningEffort(value) {
+  if (!value) return null;
+  const effort = String(value).toLowerCase();
+  if (effort === 'high' || effort === 'extended') return 'extended';
+  if (effort === 'medium' || effort === 'standard' || effort === 'low' || effort === 'minimal') return 'standard';
+  return null;
+}
+
 export function prepareTurn(ctx, request) {
   const {
     messages,
@@ -34,6 +42,16 @@ export function prepareTurn(ctx, request) {
     suffix = `IMPORTANT: You must call the tool "${choice.name}" right now. Reply only with a <tool_call> block and no plain text.`;
   }
 
+  let resolvedModel = resolveModel(model);
+  const wantsThinking = Boolean(request.reasoningEffort) && !resolvedModel.endsWith('-thinking') && !resolvedModel.endsWith('-instant') && resolvedModel !== 'auto';
+  if (wantsThinking) {
+    const candidate = `${resolvedModel}-thinking`;
+    if (ctx.config.modelCatalog.includes(candidate)) resolvedModel = candidate;
+  }
+  const effortSource =
+    request.thinkingEffort ??
+    (request.reasoningEffort && resolvedModel.endsWith('-thinking') ? request.reasoningEffort : null);
+
   const { prompt, images, attachments } = buildConversation(messages, {
     systemPrompt: [ctx.config.extraSystemPrompt, ctx.config.responseStyle].filter(Boolean).join('\n\n'),
     toolInstructions,
@@ -52,7 +70,8 @@ export function prepareTurn(ctx, request) {
     toolChoice,
     parallelToolCalls,
     stop: Array.isArray(stop) ? stop.filter(Boolean).slice(0, 4) : [],
-    model: resolveModel(model),
+    model: resolvedModel,
+    thinkingEffort: mapReasoningEffort(effortSource),
     responseFormat,
   };
 }
@@ -70,6 +89,7 @@ export async function executeTurn(ctx, prepared, { signal, onText, onReasoning, 
     tools: prepared.functions,
     toolChoice: prepared.toolChoice,
     stop: prepared.stop,
+    thinkingEffort: prepared.thinkingEffort,
     signal,
     timeoutMs: timeoutMs ?? ctx.config.requestTimeoutMs,
     uploadCache: ctx.uploadCache,

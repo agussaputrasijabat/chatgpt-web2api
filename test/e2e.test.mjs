@@ -316,6 +316,7 @@ describe('server', () => {
     expect(response.status).toBe(200);
     expect(json.object).toBe('list');
     expect(json.data.some((model) => model.id === 'auto')).toBe(true);
+    expect(json.data.some((model) => model.id === 'gpt-6-2')).toBe(true);
   });
 
   test('returns tool calls and injects the tool prompt', async () => {

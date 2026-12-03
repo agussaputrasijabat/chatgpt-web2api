@@ -21,6 +21,7 @@ Mendukung chat streaming, **function/tool calling penuh**, **Responses API**, we
 - **Image generation & edit** — URL hasil di-proxy oleh server (opsional bertanda tangan).
 - **Multi-akun** — round-robin + cooldown otomatis saat 401/403/429.
 - **Proxy pool** — rotasi egress (round-robin/random/sticky per akun) untuk semua trafik ChatGPT.
+- **Katalog model dinamis** — `/v1/models` diambil dari katalog akun (cache 5 menit), termasuk GPT-6.2.
 - **Session auto-reload** — file session dibaca ulang saat berubah (mtime).
 - **Anti "intelligent UI"** — instruksi sistem + sanitizer agar output berupa Markdown polos yang bisa dibaca AI agent.
 - **Zero state per request** — riwayat chat di-flatten menjadi satu transcript; tidak ada state yang bisa bocor antar client.
@@ -171,6 +172,28 @@ Catatan:
 - Blok `<tool_call>` yang belum lengkap ditahan agar tidak bocor sebagai teks.
 
 ---
+
+## Model & reasoning effort
+
+`GET /v1/models` diambil dari katalog akun ChatGPT (`/backend-api/models`) dan di-cache 5 menit, jadi model baru otomatis muncul tanpa update server.
+
+Slug mengikuti katalog ChatGPT:
+
+| Tampilan | Model ID | Catatan |
+|---|---|---|
+| GPT-6.2 (default) | `gpt-6-2` | `auto` juga resolve ke sini |
+| GPT-6.2 Instant | `gpt-6-2-instant` | jawaban cepat |
+| GPT-6.2 Thinking | `gpt-6-2-thinking` | reasoning |
+| GPT-6 | `gpt-6`, `gpt-6-instant`, `gpt-6-thinking` | sesuai plan |
+| GPT-5.6 | `gpt-5-6`, `gpt-5-6-instant`, `gpt-5-6-thinking` | legacy |
+
+Effort seperti picker ChatGPT:
+
+```json
+{ "model": "gpt-6-2-thinking", "reasoning_effort": "high" }
+```
+
+`high` → `thinking_effort: extended` (High), `medium`/`low` → `standard`. Kalau `reasoning_effort` dikirim dengan model non-thinking (mis. `gpt-6-2`), server otomatis memakai `gpt-6-2-thinking` bila tersedia.
 
 ## Streaming
 
@@ -389,7 +412,7 @@ Hasilnya: teks tetap utuh, tag komponen hilang.
 bun test
 ```
 
-61 test: unit (parser tool, sanitizer, render transcript, auth, SSRF guard, signed URL, proxy pool) + end-to-end dengan **mock backend ChatGPT** (streaming, tool call, tool result, Responses custom tool, files).
+68 test: unit (parser tool, sanitizer, render transcript, auth, SSRF guard, signed URL, proxy pool, katalog model) + end-to-end dengan **mock backend ChatGPT** (streaming, tool call, tool result, Responses custom tool, files).
 
 Build check:
 

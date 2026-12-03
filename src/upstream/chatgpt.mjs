@@ -346,6 +346,7 @@ function buildBody(input, images, opts) {
   } else if (opts.conversationMode) {
     body.conversation_mode = opts.conversationMode;
   }
+  if (opts.thinkingEffort) body.thinking_effort = opts.thinkingEffort;
 
   const tools = [];
   if (opts.webSearch || opts.search) tools.push({ type: 'web_search' });
@@ -644,6 +645,25 @@ export async function editImage(image, prompt, opts = {}) {
   return { ...out, prompt };
 }
 
+const modelsCache = new Map();
+const MODELS_TTL_MS = 5 * 60 * 1000;
+
+export async function listModels(opts = {}) {
+  const cacheKey = sentinelKey(opts);
+  const cached = modelsCache.get(cacheKey);
+  if (cached && cached.expiresAt > Date.now()) return cached.data;
+
+  const { prefix } = identity(opts);
+  const res = await req(opts, `${baseUrl(opts)}${prefix}/models`, {
+    headers: baseHeaders(opts),
+    signal: opts.signal,
+  });
+  if (!res.ok) await httpError(res, 'models');
+  const data = await res.json();
+  modelsCache.set(cacheKey, { data, expiresAt: Date.now() + MODELS_TTL_MS });
+  return data;
+}
+
 export function getPlan(opts = {}) {
   const token = (opts.accessToken ?? opts.token ?? process.env.CHATGPT_TOKEN ?? '').trim();
   if (!token) {
@@ -687,5 +707,6 @@ export default {
   getPlan,
   webSearch,
   deepResearch,
+  listModels,
   endpoints,
 };
