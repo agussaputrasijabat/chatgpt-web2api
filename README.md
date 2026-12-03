@@ -5,6 +5,8 @@ Gateway **API kompatibel OpenAI** untuk backend ChatGPT Android (`android.chat.o
 Mendukung chat streaming, **function/tool calling penuh**, **Responses API**, web search, vision, upload file, serta generate/edit gambar.
 
 > Tidak resmi. Gunakan token milik sendiri dan patuhi Ketentuan Layanan OpenAI.
+>
+> Repo: [github.com/agussaputrasijabat/chatgpt-web2api](https://github.com/agussaputrasijabat/chatgpt-web2api)
 
 ---
 
