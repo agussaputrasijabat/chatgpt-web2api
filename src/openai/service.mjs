@@ -1,5 +1,5 @@
 import { resolveModel } from '../config.mjs';
-import { buildConversation } from './messages.mjs';
+import { buildConversation, normalizeRole } from './messages.mjs';
 import { normalizeFunctions, normalizeTools, parseToolChoice, toolsPrompt } from './tools.mjs';
 import { runCompletion } from './completion.mjs';
 
@@ -9,6 +9,28 @@ export function mapReasoningEffort(value) {
   if (effort === 'high' || effort === 'extended') return 'extended';
   if (effort === 'medium' || effort === 'standard' || effort === 'low' || effort === 'minimal') return 'standard';
   return null;
+}
+
+let lastCompactSize = 0;
+
+function trimToBudget(messages, build, maxChars) {
+  let working = messages;
+  let result = build(working);
+  let dropped = 0;
+
+  while (result.prompt.length > maxChars && working.length > 1) {
+    const system = working.filter((message) => normalizeRole(message.role) === 'system');
+    const rest = working.filter((message) => normalizeRole(message.role) !== 'system');
+    if (rest.length <= 1) break;
+    rest.shift();
+    while (rest.length > 1 && normalizeRole(rest[0].role) !== 'user') rest.shift();
+    if (rest.length === working.length - system.length) break;
+    working = [...system, ...rest];
+    result = build(working);
+    dropped += 1;
+  }
+
+  return { result, dropped };
 }
 
 export function prepareTurn(ctx, request) {
@@ -35,9 +57,12 @@ export function prepareTurn(ctx, request) {
     const maxChars = ctx.config.toolPromptMaxChars ?? 60000;
     if (full.length > maxChars) {
       toolInstructions = toolsPrompt(activeFunctions, { toolChoice, parallelToolCalls, compact: true });
-      ctx.log?.warn?.(
-        `tool catalog too large (${full.length} chars > ${maxChars}); using compact schemas (${toolInstructions.length} chars)`,
-      );
+      if (lastCompactSize !== full.length) {
+        lastCompactSize = full.length;
+        ctx.log?.warn?.(
+          `tool catalog too large (${full.length} chars > ${maxChars}); using compact schemas (${toolInstructions.length} chars)`,
+        );
+      }
     } else {
       toolInstructions = full;
     }
@@ -62,13 +87,18 @@ export function prepareTurn(ctx, request) {
     request.thinkingEffort ??
     (request.reasoningEffort && resolvedModel.endsWith('-thinking') ? request.reasoningEffort : null);
 
-  const { prompt, images, attachments } = buildConversation(messages, {
-    systemPrompt: [ctx.config.extraSystemPrompt, ctx.config.responseStyle].filter(Boolean).join('\n\n'),
-    toolInstructions,
-    responseFormat,
-    maxToolResultChars: ctx.config.maxToolResultChars,
-    suffix,
-  });
+  const build = (history) =>
+    buildConversation(history, {
+      systemPrompt: [ctx.config.extraSystemPrompt, ctx.config.responseStyle].filter(Boolean).join('\n\n'),
+      toolInstructions,
+      responseFormat,
+      maxToolResultChars: ctx.config.maxToolResultChars,
+      suffix,
+    });
+
+  const { result: conversation, dropped } = trimToBudget(messages, build, ctx.config.maxPromptChars ?? 170000);
+  if (dropped) ctx.log?.info?.(`prompt budget: dropped ${dropped} oldest turn(s)`);
+  const { prompt, images, attachments } = conversation;
 
   return {
     prompt,
