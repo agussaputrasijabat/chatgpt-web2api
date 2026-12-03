@@ -346,6 +346,10 @@ export async function withAccount(pool, fn, { proxyPool } = {}) {
       proxyPool?.reward(proxy);
       return { result, account, proxy };
     } catch (error) {
+      if (!(error instanceof HttpError)) {
+        const detail = String(error?.message ?? '').replace(/Bearer\s+\S+/gi, 'Bearer ***');
+        log?.warn?.(`upstream attempt ${attempt + 1} failed: ${error?.name ?? 'Error'} ${error?.status ?? ''} ${detail.slice(0, 400)}`);
+      }
       if (account && shouldPenalizeAccount(error)) pool.penalize(account, cooldownFor(error));
       if (proxy && shouldPenalizeProxy(error)) proxyPool.penalize(proxy, proxyCooldownFor(error));
       if (isRetryable(error) && attempt < maxAttempts - 1) {
@@ -382,6 +386,7 @@ export async function runCompletion(options) {
     fileStore,
     proxyPool,
     allowPrivateUrls = false,
+    log = null,
   } = options;
 
   const deadline = timeoutMs > 0 ? Date.now() + timeoutMs : 0;
@@ -513,6 +518,10 @@ export async function runCompletion(options) {
         proxy: proxy ? { id: proxy.id, label: proxy.label } : null,
       };
     } catch (error) {
+      if (!(error instanceof HttpError)) {
+        const detail = String(error?.message ?? '').replace(/Bearer\s+\S+/gi, 'Bearer ***');
+        log?.warn?.(`upstream attempt ${attempt + 1} failed: ${error?.name ?? 'Error'} ${error?.status ?? ''} ${detail.slice(0, 400)}`);
+      }
       if (account && shouldPenalizeAccount(error)) pool.penalize(account, cooldownFor(error));
       if (proxy && shouldPenalizeProxy(error)) proxyPool.penalize(proxy, proxyCooldownFor(error));
       if (!emitted && isRetryable(error) && attempt < maxAttempts - 1) {
