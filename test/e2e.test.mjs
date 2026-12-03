@@ -12,6 +12,9 @@ let server;
 let base;
 let health;
 let lastPrompt = '';
+let lastRequestBody = null;
+let lastAssistantMessageId = null;
+let lastConversationId = null;
 let proxyA;
 let proxyB;
 let lan = null;
@@ -28,10 +31,13 @@ const weatherTool = {
   },
 };
 
-function conversationStream(prompt) {
+function conversationStream(body, prompt) {
   const encoder = new TextEncoder();
-  const conversationId = crypto.randomUUID();
+  const conversationId = body.conversation_id ?? crypto.randomUUID();
   const messageId = crypto.randomUUID();
+  lastRequestBody = body;
+  lastAssistantMessageId = messageId;
+  lastConversationId = conversationId;
   const events = [];
 
   const emit = (text, status = 'in_progress') => {
@@ -184,7 +190,7 @@ beforeAll(async () => {
         const message = body.messages?.[0];
         const prompt = (message?.content?.parts ?? []).filter((part) => typeof part === 'string').join('');
         lastPrompt = prompt;
-        return conversationStream(prompt);
+        return conversationStream(body, prompt);
       }
       return new Response('not found', { status: 404 });
     },
@@ -481,6 +487,34 @@ describe('server', () => {
 
     const proxies = await fetch(`${authBase}/v1/proxies`);
     expect(proxies.status).toBe(401);
+  });
+
+  test('reuses the upstream conversation for the same thread', async () => {
+    const first = 'reuse-thread-first';
+    const firstResponse = await (
+      await post('/v1/chat/completions', {
+        model: 'auto',
+        messages: [{ role: 'user', content: first }],
+      })
+    ).json();
+    const conversationId = lastConversationId;
+    const parentId = lastAssistantMessageId;
+
+    const secondResponse = await (
+      await post('/v1/chat/completions', {
+        model: 'auto',
+        messages: [
+          { role: 'user', content: first },
+          { role: 'assistant', content: firstResponse.choices[0].message.content },
+          { role: 'user', content: 'reuse-thread-second' },
+        ],
+      })
+    ).json();
+
+    expect(secondResponse.choices[0].message.content).toBe('Hello from mock.');
+    expect(lastRequestBody.conversation_id).toBe(conversationId);
+    expect(lastRequestBody.parent_message_id).toBe(parentId);
+    expect(lastPrompt).toBe('reuse-thread-second');
   });
 
   test('rejects unknown routes with an OpenAI error object', async () => {

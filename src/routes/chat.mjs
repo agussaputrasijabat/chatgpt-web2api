@@ -3,6 +3,7 @@ import { readJson, createSSE, sseResponse, HttpError } from '../lib/http.mjs';
 import { chatUsage, randomId } from '../lib/usage.mjs';
 import { authenticate } from '../lib/auth.mjs';
 import { prepareTurn, executeTurn, executeWithForcedRetry } from '../openai/service.mjs';
+import { threadKey, matchConversation, fingerprintMessage } from '../openai/conversations.mjs';
 
 const FINGERPRINT = 'fp_chatgpt_web2api';
 
@@ -124,6 +125,34 @@ function validateMessages(messages) {
   }
 }
 
+function assistantHistoryMessage(result) {
+  return {
+    role: 'assistant',
+    content: result.text || null,
+    ...(result.calls.length
+      ? {
+          tool_calls: result.calls.map((call) => ({
+            id: call.id,
+            type: 'function',
+            function: { name: call.name, arguments: call.arguments },
+          })),
+        }
+      : {}),
+  };
+}
+
+function rememberConversation(ctx, key, messages, result, reuse) {
+  if (!key || !ctx.config.conversationReuse) return;
+  if (!result.conversationId || !result.parentMessageId) return;
+  const assistant = assistantHistoryMessage(result);
+  ctx.conversations.set(key, {
+    conversationId: result.conversationId,
+    parentMessageId: result.parentMessageId,
+    hashes: [...messages, assistant].map(fingerprintMessage),
+  });
+  ctx.log?.info?.(`conversation ${reuse ? 'reuse' : 'new'} key=${key.slice(0, 8)} id=${result.conversationId}`);
+}
+
 function buildChatResponse(result, meta, prompt, model) {
   const finishReason = result.calls.length ? 'tool_calls' : 'stop';
   const toolCalls = result.calls.map((call) => ({
@@ -166,6 +195,14 @@ export function chatRoutes(ctx) {
         const body = await readJson(request, ctx.config.maxBodyBytes);
         validateMessages(body.messages);
 
+        const threadUser =
+          body.user ?? body.metadata?.session_id ?? request.headers.get('x-session-id') ?? '';
+        const key = ctx.config.conversationReuse
+          ? threadKey(body.messages, { user: String(threadUser || '') })
+          : null;
+        const entry = key ? ctx.conversations.get(key) : null;
+        const match = entry ? matchConversation(entry, body.messages) : null;
+
         const prepared = prepareTurn(ctx, {
           messages: body.messages,
           model: body.model,
@@ -177,7 +214,12 @@ export function chatRoutes(ctx) {
           stop: parseStop(body.stop),
           reasoningEffort: body.reasoning_effort,
           thinkingEffort: body.thinking_effort,
+          deltaMessages: match?.delta ?? null,
         });
+
+        const reuse = Boolean(match?.delta && prepared.usedDelta);
+        const conversationId = reuse ? entry.conversationId : null;
+        const parentMessageId = reuse ? entry.parentMessageId : null;
 
         const id = `chatcmpl-${randomId(12)}`;
         const created = Math.floor(Date.now() / 1000);
@@ -199,10 +241,13 @@ export function chatRoutes(ctx) {
             try {
               const result = await executeTurn(ctx, prepared, {
                 signal: controller.signal,
+                conversationId,
+                parentMessageId,
                 onText: (delta) => writer.text(delta),
                 onReasoning: (delta) => writer.reasoning(delta),
                 onToolCall: (call, index) => writer.toolCall(call, index),
               });
+              rememberConversation(ctx, key, body.messages, result, reuse);
               writer.finish(
                 result.calls.length ? 'tool_calls' : 'stop',
                 chatUsage(prepared.prompt, `${result.text}${result.reasoning}`),
@@ -222,7 +267,12 @@ export function chatRoutes(ctx) {
           return sseResponse(sse);
         }
 
-        const result = await executeWithForcedRetry(ctx, prepared, { signal: request.signal });
+        const result = await executeWithForcedRetry(ctx, prepared, {
+          signal: request.signal,
+          conversationId,
+          parentMessageId,
+        });
+        rememberConversation(ctx, key, body.messages, result, reuse);
         return buildChatResponse(result, meta, prepared.prompt, prepared.model);
       },
       {

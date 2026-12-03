@@ -1,5 +1,5 @@
 import { resolveModel } from '../config.mjs';
-import { buildConversation, normalizeRole } from './messages.mjs';
+import { buildConversation, buildDeltaConversation, normalizeRole } from './messages.mjs';
 import { normalizeFunctions, normalizeTools, parseToolChoice, toolsPrompt } from './tools.mjs';
 import { runCompletion } from './completion.mjs';
 
@@ -43,6 +43,7 @@ export function prepareTurn(ctx, request) {
     parallelToolCalls = true,
     responseFormat = null,
     stop = [],
+    deltaMessages = null,
   } = request;
 
   const { functions, builtins, customNames } = normalizeTools(tools);
@@ -96,8 +97,24 @@ export function prepareTurn(ctx, request) {
       suffix,
     });
 
-  const { result: conversation, dropped } = trimToBudget(messages, build, ctx.config.maxPromptChars ?? 170000);
-  if (dropped) ctx.log?.info?.(`prompt budget: dropped ${dropped} oldest turn(s)`);
+  let conversation = null;
+  let usedDelta = false;
+  if (deltaMessages?.length) {
+    const delta = buildDeltaConversation(deltaMessages, messages, {
+      maxToolResultChars: ctx.config.maxToolResultChars,
+    });
+    if (delta.prompt) {
+      conversation = delta;
+      usedDelta = true;
+    }
+  }
+
+  if (!conversation) {
+    const trimmed = trimToBudget(messages, build, ctx.config.maxPromptChars ?? 170000);
+    if (trimmed.dropped) ctx.log?.info?.(`prompt budget: dropped ${trimmed.dropped} oldest turn(s)`);
+    conversation = trimmed.result;
+  }
+
   const { prompt, images, attachments } = conversation;
 
   return {
@@ -113,10 +130,11 @@ export function prepareTurn(ctx, request) {
     model: resolvedModel,
     thinkingEffort: mapReasoningEffort(effortSource),
     responseFormat,
+    usedDelta,
   };
 }
 
-export async function executeTurn(ctx, prepared, { signal, onText, onReasoning, onToolCall, timeoutMs } = {}) {
+export async function executeTurn(ctx, prepared, { signal, onText, onReasoning, onToolCall, timeoutMs, conversationId = null, parentMessageId = null } = {}) {
   return runCompletion({
     pool: ctx.pool,
     baseUrl: ctx.config.baseUrl,
@@ -130,6 +148,8 @@ export async function executeTurn(ctx, prepared, { signal, onText, onReasoning, 
     toolChoice: prepared.toolChoice,
     stop: prepared.stop,
     thinkingEffort: prepared.thinkingEffort,
+    conversationId,
+    parentMessageId,
     signal,
     timeoutMs: timeoutMs ?? ctx.config.requestTimeoutMs,
     uploadCache: ctx.uploadCache,
@@ -149,10 +169,14 @@ export function isForcedToolChoice(toolChoice) {
   return Boolean(toolChoice.function?.name || toolChoice.name);
 }
 
-export async function executeWithForcedRetry(ctx, prepared, { signal, allowRetry = true } = {}) {
+export async function executeWithForcedRetry(
+  ctx,
+  prepared,
+  { signal, allowRetry = true, conversationId = null, parentMessageId = null } = {},
+) {
   const started = Date.now();
-  const first = await executeTurn(ctx, prepared, { signal });
-  if (!allowRetry || first.calls.length || !isForcedToolChoice(prepared.toolChoice)) return first;
+  const first = await executeTurn(ctx, prepared, { signal, conversationId, parentMessageId });
+  if (!allowRetry || conversationId || first.calls.length || !isForcedToolChoice(prepared.toolChoice)) return first;
 
   const remaining = Math.max(5000, (ctx.config.requestTimeoutMs ?? 300000) - (Date.now() - started));
   ctx.log.warn('forced tool_choice produced no tool call; retrying once');
@@ -162,6 +186,6 @@ export async function executeWithForcedRetry(ctx, prepared, { signal, allowRetry
       ...prepared,
       prompt: `${prepared.prompt}\n\nYour previous reply did not include a tool call. You MUST output only a <tool_call> block now, with no plain text.`,
     },
-    { signal, timeoutMs: remaining },
+    { signal, timeoutMs: remaining, conversationId, parentMessageId },
   );
 }

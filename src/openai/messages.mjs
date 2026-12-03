@@ -142,6 +142,42 @@ function joinBlocks(...blocks) {
   return blocks.filter((block) => typeof block === 'string' && block.trim()).join('\n\n');
 }
 
+export function buildDeltaConversation(deltaMessages, historyMessages, options = {}) {
+  const { maxToolResultChars = 20000 } = options;
+  const images = [];
+  const attachments = [];
+  const ctx = { images, attachments, imageCount: 0 };
+  const nameByCallId = new Map();
+
+  for (const message of historyMessages ?? []) {
+    for (const call of message?.tool_calls ?? []) {
+      if (call?.id && call?.function?.name) nameByCallId.set(call.id, call.function.name);
+    }
+    if (message?.role === 'assistant' && message?.function_call?.name && message?.id) {
+      nameByCallId.set(message.id, message.function_call.name);
+    }
+  }
+
+  const blocks = [];
+  for (const message of deltaMessages ?? []) {
+    const role = normalizeRole(message?.role);
+    if (role === 'user') {
+      const text = renderUserContent(message.content, ctx).trim();
+      if (text) blocks.push(text);
+    } else if (role === 'tool') {
+      blocks.push(
+        renderToolResult(
+          { role: 'tool', content: message.content, toolCallId: message.tool_call_id, name: message.name },
+          nameByCallId,
+          maxToolResultChars,
+        ),
+      );
+    }
+  }
+
+  return { prompt: blocks.join('\n\n').trim(), images, attachments };
+}
+
 export function buildConversation(messages, options = {}) {
   const {
     systemPrompt = '',

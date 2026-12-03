@@ -377,6 +377,8 @@ export async function runCompletion(options) {
     toolChoice = 'auto',
     stop = [],
     thinkingEffort = null,
+    conversationId = null,
+    parentMessageId = null,
     signal,
     timeoutMs = 300000,
     onText,
@@ -494,6 +496,8 @@ export async function runCompletion(options) {
         signal: composed,
         proxy,
         thinkingEffort,
+        conversationId,
+        parentMessageId,
       })) {
         state.apply(event);
         flush();

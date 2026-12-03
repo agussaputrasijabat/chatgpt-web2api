@@ -7,6 +7,7 @@ import { UploadCache } from './openai/completion.mjs';
 import { createLogger } from './lib/log.mjs';
 import { createApp } from './app.mjs';
 import { ProxyPool } from './proxy.mjs';
+import { ConversationStore } from './openai/conversations.mjs';
 
 const log = createLogger(config.logLevel);
 
@@ -34,6 +35,7 @@ const ctx = {
   fileStore: new FileStore(config.dataDir),
   uploadCache: new UploadCache(config.uploadCacheSize),
   responseStore: new Map(),
+  conversations: new ConversationStore({ ttlMs: config.conversationTtlMs, max: config.conversationMax }),
 };
 
 const app = createApp(ctx);

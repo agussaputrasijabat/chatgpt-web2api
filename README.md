@@ -22,6 +22,7 @@ Mendukung chat streaming, **function/tool calling penuh**, **Responses API**, we
 - **Multi-akun** — round-robin + cooldown otomatis saat 401/403/429.
 - **Proxy pool** — rotasi egress (round-robin/random/sticky per akun) untuk semua trafik ChatGPT.
 - **Katalog model dinamis** — `/v1/models` diambil dari katalog akun (cache 5 menit), termasuk GPT-6.2.
+- **Reuse conversation** — satu thread memakai satu percakapan ChatGPT; request berikutnya hanya mengirim delta.
 - **Session auto-reload** — file session dibaca ulang saat berubah (mtime).
 - **Anti "intelligent UI"** — instruksi sistem + sanitizer agar output berupa Markdown polos yang bisa dibaca AI agent.
 - **Zero state per request** — riwayat chat di-flatten menjadi satu transcript; tidak ada state yang bisa bocor antar client.
@@ -194,6 +195,19 @@ Effort seperti picker ChatGPT:
 ```
 
 `high` → `thinking_effort: extended` (High), `medium`/`low` → `standard`. Kalau `reasoning_effort` dikirim dengan model non-thinking (mis. `gpt-6-2`), server otomatis memakai `gpt-6-2-thinking` bila tersedia.
+
+## Reuse conversation
+
+Tanpa reuse, setiap request membuat percakapan baru di ChatGPT. Server sekarang menyimpan mapping thread → `conversation_id` + `parent_message_id` yang dikembalikan backend, lalu request berikutnya mengirim **hanya pesan baru** ke percakapan yang sama.
+
+- Thread diidentifikasi dari `user` (body), `metadata.session_id`, header `x-session-id`, atau hash system prompt + pesan user pertama.
+- Berlaku untuk `/v1/chat/completions` (termasuk tool loop); `parent_message_id` diperbarui setiap turn.
+- TTL default 1 jam (`CONVERSATION_TTL_MS`), maks 500 thread (`CONVERSATION_MAX`), in-memory (restart = sesi baru).
+- Matikan dengan `CONVERSATION_REUSE=false`.
+- Client yang mengirim ulang riwayat lengkap (seperti OpenCode) otomatis memakai delta. Client yang tidak mengirim ulang pesan assistant akan membuat percakapan baru.
+- Untuk memisahkan dua thread dengan prompt pertama identik, kirim `user` atau `x-session-id` yang berbeda.
+
+Efek samping yang diinginkan: sidebar ChatGPT tidak lagi penuh satu percakapan per request, dan prompt turn lanjutan jauh lebih kecil (tidak mengirim ulang seluruh transkrip + katalog tools).
 
 ## Streaming
 
@@ -412,7 +426,7 @@ Hasilnya: teks tetap utuh, tag komponen hilang.
 bun test
 ```
 
-68 test: unit (parser tool, sanitizer, render transcript, auth, SSRF guard, signed URL, proxy pool, katalog model) + end-to-end dengan **mock backend ChatGPT** (streaming, tool call, tool result, Responses custom tool, files).
+79 test: unit (parser tool, sanitizer, render transcript, auth, SSRF guard, signed URL, proxy pool, katalog model, reuse conversation) + end-to-end dengan **mock backend ChatGPT** (streaming, tool call, tool result, Responses custom tool, files).
 
 Build check:
 
