@@ -348,7 +348,7 @@ export async function withAccount(pool, fn, { proxyPool } = {}) {
     } catch (error) {
       if (!(error instanceof HttpError)) {
         const detail = String(error?.message ?? '').replace(/Bearer\s+\S+/gi, 'Bearer ***');
-        log?.warn?.(`upstream attempt ${attempt + 1} failed: ${error?.name ?? 'Error'} ${error?.status ?? ''} ${detail.slice(0, 400)}`);
+        log?.warn?.(`upstream attempt ${attempt + 1} failed: ${error?.name ?? 'Error'} ${error?.status ?? ''} prompt=${prompt.length} tools=${JSON.stringify(tools).length} ${detail.slice(0, 300)}`);
       }
       if (account && shouldPenalizeAccount(error)) pool.penalize(account, cooldownFor(error));
       if (proxy && shouldPenalizeProxy(error)) proxyPool.penalize(proxy, proxyCooldownFor(error));
@@ -520,7 +520,7 @@ export async function runCompletion(options) {
     } catch (error) {
       if (!(error instanceof HttpError)) {
         const detail = String(error?.message ?? '').replace(/Bearer\s+\S+/gi, 'Bearer ***');
-        log?.warn?.(`upstream attempt ${attempt + 1} failed: ${error?.name ?? 'Error'} ${error?.status ?? ''} ${detail.slice(0, 400)}`);
+        log?.warn?.(`upstream attempt ${attempt + 1} failed: ${error?.name ?? 'Error'} ${error?.status ?? ''} prompt=${prompt.length} tools=${JSON.stringify(tools).length} ${detail.slice(0, 300)}`);
       }
       if (account && shouldPenalizeAccount(error)) pool.penalize(account, cooldownFor(error));
       if (proxy && shouldPenalizeProxy(error)) proxyPool.penalize(proxy, proxyCooldownFor(error));
