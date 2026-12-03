@@ -11,6 +11,8 @@ export function healthRoutes(ctx) {
         version: '1.0.0',
         mode: ctx.pool.size ? 'account' : 'guest',
         accounts: ctx.pool.size,
+        proxies: ctx.proxies?.size ?? 0,
+        outbound: ctx.proxies?.size ? 'proxy' : 'direct',
         uptime: Math.round(process.uptime()),
       }),
       { detail: { tags: ['System'], summary: 'Health check' } },
@@ -26,5 +28,18 @@ export function healthRoutes(ctx) {
         };
       },
       { detail: { tags: ['System'], summary: 'List configured ChatGPT accounts' } },
+    )
+    .get(
+      '/v1/proxies',
+      ({ request }) => {
+        authenticate(ctx, request);
+        return {
+          object: 'list',
+          strategy: ctx.proxies?.size ? ctx.proxies.strategy : 'none',
+          sticky_account: ctx.proxies?.stickyAccount ?? false,
+          data: ctx.proxies?.describe() ?? [],
+        };
+      },
+      { detail: { tags: ['System'], summary: 'List outbound proxies' } },
     );
 }

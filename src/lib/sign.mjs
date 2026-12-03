@@ -9,9 +9,10 @@ export function signFileQuery(id, ttlSeconds = 86400) {
 }
 
 export function verifyFileQuery(id, exp, sig) {
+  const now = Math.floor(Date.now() / 1000);
   const expires = Number(exp);
-  if (!Number.isFinite(expires) || expires < Math.floor(Date.now() / 1000)) return false;
+  if (!Number.isFinite(expires) || expires < now || expires > now + 7 * 86400) return false;
+  if (typeof sig !== 'string' || !/^[a-f0-9]{32}$/.test(sig)) return false;
   const expected = crypto.createHmac('sha256', secret).update(`${id}:${expires}`).digest('hex').slice(0, 32);
-  if (typeof sig !== 'string' || sig.length !== expected.length) return false;
-  return crypto.timingSafeEqual(Buffer.from(sig), Buffer.from(expected));
+  return crypto.timingSafeEqual(Buffer.from(sig, 'hex'), Buffer.from(expected, 'hex'));
 }

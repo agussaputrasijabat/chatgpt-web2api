@@ -1,5 +1,6 @@
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
 import fs from 'node:fs';
+import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 
@@ -11,6 +12,12 @@ let server;
 let base;
 let health;
 let lastPrompt = '';
+let proxyA;
+let proxyB;
+let lan = null;
+let authServer;
+let authBase;
+let authDataDir;
 
 const weatherTool = {
   type: 'function',
@@ -68,11 +75,91 @@ function conversationStream(prompt) {
   return new Response(stream, { headers: { 'content-type': 'text/event-stream' } });
 }
 
+function lanAddress() {
+  for (const list of Object.values(os.networkInterfaces())) {
+    for (const item of list ?? []) {
+      if (item.family === 'IPv4' && !item.internal) return item.address;
+    }
+  }
+  return null;
+}
+
 async function freePort() {
   const probe = Bun.serve({ port: 0, fetch: () => new Response('ok') });
   const port = probe.port;
   probe.stop(true);
   return port;
+}
+
+function createCountingProxy() {
+  const sockets = new Set();
+  const state = { hits: 0, paths: [] };
+
+  const server = net.createServer((client) => {
+    sockets.add(client);
+    client.on('close', () => sockets.delete(client));
+    client.on('error', () => {});
+
+    let buffer = Buffer.alloc(0);
+    const onData = (chunk) => {
+      buffer = Buffer.concat([buffer, chunk]);
+      const separator = buffer.indexOf('\r\n\r\n');
+      if (separator === -1) return;
+
+      client.pause();
+      client.off('data', onData);
+
+      const head = buffer.subarray(0, separator).toString('latin1');
+      const rest = buffer.subarray(separator + 4);
+      const [requestLine, ...headerLines] = head.split('\r\n');
+      const [method, target, version] = requestLine.split(' ');
+      state.hits += 1;
+
+      if (method === 'CONNECT') {
+        const [host, port] = target.split(':');
+        const upstream = net.connect(Number(port), host, () => {
+          client.write('HTTP/1.1 200 Connection Established\r\n\r\n');
+          if (rest.length) upstream.write(rest);
+          client.pipe(upstream);
+          upstream.pipe(client);
+        });
+        upstream.on('error', () => client.destroy());
+        return;
+      }
+
+      let url;
+      try {
+        url = new URL(target);
+      } catch {
+        client.destroy();
+        return;
+      }
+      state.paths.push(url.pathname);
+
+      const upstream = net.connect(Number(url.port || 80), url.hostname, () => {
+        const rewritten = `${method} ${url.pathname}${url.search} ${version}\r\n${headerLines.join('\r\n')}\r\n\r\n`;
+        upstream.write(Buffer.concat([Buffer.from(rewritten, 'latin1'), rest]));
+        client.pipe(upstream);
+        upstream.pipe(client);
+      });
+      upstream.on('error', () => client.destroy());
+    };
+
+    client.on('data', onData);
+  });
+
+  return new Promise((resolve) => {
+    server.listen(0, '127.0.0.1', () => {
+      resolve({
+        port: server.address().port,
+        state,
+        stop() {
+          for (const socket of sockets) socket.destroy();
+          server.close();
+        },
+      });
+    });
+  });
 }
 
 async function post(pathname, body) {
@@ -86,6 +173,7 @@ async function post(pathname, body) {
 beforeAll(async () => {
   mock = Bun.serve({
     port: 0,
+    hostname: '0.0.0.0',
     async fetch(request) {
       const url = new URL(request.url);
       if (url.pathname === '/backend-anon/sentinel/chat-requirements') {
@@ -104,6 +192,9 @@ beforeAll(async () => {
 
   const port = await freePort();
   base = `http://127.0.0.1:${port}`;
+  lan = lanAddress();
+  proxyA = await createCountingProxy();
+  proxyB = await createCountingProxy();
   server = Bun.spawn(['bun', 'src/index.mjs'], {
     cwd: projectRoot,
     env: {
@@ -113,11 +204,13 @@ beforeAll(async () => {
       LOG_LEVEL: 'error',
       DATA_DIR: dataDir,
       API_KEY: '',
-      CHATGPT_BASE_URL: `http://127.0.0.1:${mock.port}`,
+      CHATGPT_BASE_URL: `http://${lan ?? '127.0.0.1'}:${mock.port}`,
       CHATGPT_TOKEN: '',
       CHATGPT_ACCOUNT_ID: '',
       CHATGPT_ACCOUNTS: '',
       CHATGPT_SESSION_FILE: '/nonexistent/session.json',
+      CHATGPT_PROXIES: `http://127.0.0.1:${proxyA.port}\nhttp://127.0.0.1:${proxyB.port}`,
+      PROXY_STRATEGY: 'round-robin',
     },
     stdout: 'pipe',
     stderr: 'pipe',
@@ -141,16 +234,80 @@ beforeAll(async () => {
   throw new Error(`server failed to start: ${lastError?.message}\n${stderr}`);
 });
 
+async function waitForHealth(url) {
+  for (let attempt = 0; attempt < 100; attempt += 1) {
+    try {
+      const response = await fetch(url);
+      if (response.ok) return response.json();
+    } catch {
+      /* retry */
+    }
+    await Bun.sleep(100);
+  }
+  throw new Error(`server did not become healthy: ${url}`);
+}
+
+beforeAll(async () => {
+  authDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'chatgpt-web2api-auth-'));
+  const authPort = await freePort();
+  authBase = `http://127.0.0.1:${authPort}`;
+  authServer = Bun.spawn(['bun', 'src/index.mjs'], {
+    cwd: projectRoot,
+    env: {
+      ...process.env,
+      HOST: '127.0.0.1',
+      PORT: String(authPort),
+      LOG_LEVEL: 'error',
+      DATA_DIR: authDataDir,
+      API_KEY: 'secret-key',
+      CHATGPT_BASE_URL: `http://${lan ?? '127.0.0.1'}:${mock.port}`,
+      CHATGPT_TOKEN: '',
+      CHATGPT_ACCOUNT_ID: '',
+      CHATGPT_ACCOUNTS: '',
+      CHATGPT_SESSION_FILE: '/nonexistent/session.json',
+      CHATGPT_PROXIES: '',
+    },
+    stdout: 'pipe',
+    stderr: 'pipe',
+  });
+  await waitForHealth(`${authBase}/health`);
+});
+
 afterAll(() => {
   server?.kill();
+  authServer?.kill();
   mock?.stop(true);
+  proxyA?.stop();
+  proxyB?.stop();
   fs.rmSync(dataDir, { recursive: true, force: true });
+  if (authDataDir) fs.rmSync(authDataDir, { recursive: true, force: true });
 });
 
 describe('server', () => {
   test('starts in guest mode without a session', () => {
     expect(health.status).toBe('ok');
     expect(health.mode).toBe('guest');
+    expect(health.outbound).toBe('proxy');
+    expect(health.proxies).toBe(2);
+  });
+
+  test('reports the proxy pool', async () => {
+    const json = await (await fetch(`${base}/v1/proxies`)).json();
+    expect(json.object).toBe('list');
+    expect(json.strategy).toBe('round-robin');
+    expect(json.data).toHaveLength(2);
+  });
+
+  test('round-robins upstream traffic across proxies', async () => {
+    if (!lan) return;
+    const before = [proxyA.state.hits, proxyB.state.hits];
+    await post('/v1/chat/completions', { model: 'auto', messages: [{ role: 'user', content: 'proxy one' }] });
+    await post('/v1/chat/completions', { model: 'auto', messages: [{ role: 'user', content: 'proxy two' }] });
+    const deltaA = proxyA.state.hits - before[0];
+    const deltaB = proxyB.state.hits - before[1];
+    // Bun may keep-alive the proxy connection, so count connections rather than requests
+    expect(deltaA).toBeGreaterThanOrEqual(1);
+    expect(deltaB).toBeGreaterThanOrEqual(1);
   });
 
   test('lists models', async () => {
@@ -283,6 +440,46 @@ describe('server', () => {
 
     const deleted = await (await fetch(`${base}/v1/files/${uploaded.id}`, { method: 'DELETE' })).json();
     expect(deleted.deleted).toBe(true);
+  });
+
+  test('only reflects localhost origins by default', async () => {
+    const evil = await fetch(`${base}/health`, { headers: { origin: 'https://evil.example' } });
+    expect(evil.headers.get('access-control-allow-origin')).toBeNull();
+
+    const local = await fetch(`${base}/health`, { headers: { origin: 'http://localhost:3000' } });
+    expect(local.headers.get('access-control-allow-origin')).toBe('http://localhost:3000');
+  });
+
+  test('requires the API key on inference endpoints', async () => {
+    const response = await fetch(`${authBase}/v1/chat/completions`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'auto', messages: [{ role: 'user', content: 'hi' }] }),
+    });
+    expect(response.status).toBe(401);
+    const json = await response.json();
+    expect(json.error.type).toBe('authentication_error');
+  });
+
+  test('accepts the configured API key', async () => {
+    const response = await fetch(`${authBase}/v1/chat/completions`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: 'Bearer secret-key' },
+      body: JSON.stringify({ model: 'auto', messages: [{ role: 'user', content: 'hi' }] }),
+    });
+    expect(response.status).toBe(200);
+  });
+
+  test('protects responses and proxy metadata', async () => {
+    const responses = await fetch(`${authBase}/v1/responses`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'auto', input: 'hi' }),
+    });
+    expect(responses.status).toBe(401);
+
+    const proxies = await fetch(`${authBase}/v1/proxies`);
+    expect(proxies.status).toBe(401);
   });
 
   test('rejects unknown routes with an OpenAI error object', async () => {

@@ -3,6 +3,7 @@ import { readFormData, HttpError } from '../lib/http.mjs';
 import { authenticate } from '../lib/auth.mjs';
 import { verifyFileQuery } from '../lib/sign.mjs';
 import { uploadFile as upstreamUpload } from '../upstream/chatgpt.mjs';
+import { shouldPenalizeAccount } from '../openai/completion.mjs';
 
 function safeFilename(name) {
   return String(name ?? 'file').replace(/["\r\n]/g, '_');
@@ -33,6 +34,7 @@ export function filesRoutes(ctx) {
         if (ctx.pool.size) {
           const account = ctx.pool.pick();
           if (account) {
+            const proxy = ctx.proxies?.pick(account.id) ?? null;
             try {
               const uploaded = await upstreamUpload(buffer, {
                 account,
@@ -43,12 +45,15 @@ export function filesRoutes(ctx) {
                 mimeType,
                 useCase,
                 signal: request.signal,
+                proxy,
               });
               upstreamId = uploaded.fileId;
               accountId = account.id;
               ctx.pool.reward(account);
+              ctx.proxies?.reward(proxy);
             } catch (error) {
-              ctx.pool.penalize(account, 15000);
+              if (shouldPenalizeAccount(error)) ctx.pool.penalize(account, 15000);
+              ctx.proxies?.penalize(proxy, 30000);
               ctx.log.warn('upstream file upload failed; stored locally only:', error.message);
             }
           }
@@ -88,11 +93,13 @@ export function filesRoutes(ctx) {
     .get(
       '/files/:id/content',
       ({ request, params }) => {
+        let signedUrl = false;
         try {
           authenticate(ctx, request);
         } catch (error) {
           const url = new URL(request.url);
           if (!verifyFileQuery(params.id, url.searchParams.get('exp'), url.searchParams.get('sig'))) throw error;
+          signedUrl = true;
         }
 
         const item = ctx.fileStore.get(params.id);
@@ -105,7 +112,7 @@ export function filesRoutes(ctx) {
             'content-type': item.mime_type || 'application/octet-stream',
             'content-length': String(buffer.length),
             'content-disposition': `inline; filename="${safeFilename(item.filename)}"`,
-            'cache-control': 'public, max-age=31536000, immutable',
+            'cache-control': signedUrl ? 'public, max-age=3600' : 'private, no-store',
           },
         });
       },

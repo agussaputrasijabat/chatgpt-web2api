@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import { assertPublicHttpUrl } from '../lib/net-guard.mjs';
 
 const DEFAULT_BASE = 'https://android.chat.openai.com';
 const ANON = '/backend-anon';
@@ -44,7 +45,24 @@ function baseHeaders(opts, extra = {}) {
   return headers;
 }
 
-function solveProofOfWork(spec) {
+function trustedDownloadHost(hostname) {
+  const host = String(hostname).toLowerCase();
+  return (
+    host === 'chatgpt.com' ||
+    host.endsWith('.chatgpt.com') ||
+    host === 'openai.com' ||
+    host.endsWith('.openai.com') ||
+    host.endsWith('.oaiusercontent.com') ||
+    host.endsWith('.blob.core.windows.net')
+  );
+}
+
+function req(opts, url, init = {}) {
+  const proxy = opts.proxy?.url;
+  return proxy ? fetch(url, { ...init, proxy }) : fetch(url, init);
+}
+
+async function solveProofOfWork(spec) {
   const cfg = spec.proofofwork?.config || spec;
   const difficulty = typeof cfg.difficulty === 'object' ? cfg.difficulty.value : Number(cfg.difficulty);
   const line = cfg.required?.line ?? String(cfg.required ?? '');
@@ -53,8 +71,22 @@ function solveProofOfWork(spec) {
   for (let nonce = 0; nonce < 1e8; nonce += 1) {
     const hex = crypto.createHash('sha256').update(`${target}${nonce}`).digest('hex');
     if (hex.startsWith(prefix)) return { line, nonce };
+    if ((nonce & 0x7fff) === 0) await new Promise((resolve) => setTimeout(resolve, 0));
   }
   throw new UpstreamError('proof-of-work: nonce space exhausted', { code: 'proof_of_work_exhausted' });
+}
+
+const SENTINEL_TTL_MS = 30000;
+const sentinelCache = new Map();
+
+function sentinelKey(opts) {
+  const { token } = identity(opts);
+  const proxy = opts.proxy?.url ?? 'direct';
+  return crypto.createHash('sha256').update(`${token ?? 'guest'}|${proxy}`).digest('hex');
+}
+
+function invalidateSentinel(opts) {
+  sentinelCache.delete(sentinelKey(opts));
 }
 
 async function httpError(res, label) {
@@ -78,13 +110,17 @@ async function httpError(res, label) {
 }
 
 export async function chatRequirements(opts = {}) {
+  const cacheKey = sentinelKey(opts);
+  const cached = sentinelCache.get(cacheKey);
+  if (cached && cached.expiresAt > Date.now()) return cached.data;
+
   const { prefix } = identity(opts);
   const headers = baseHeaders(opts, {
     'content-type': 'application/json',
     'openai-sentinel-chat-requirements-token': 'undefined',
   });
 
-  const first = await fetch(`${baseUrl(opts)}${prefix}/sentinel/chat-requirements`, {
+  const first = await req(opts, `${baseUrl(opts)}${prefix}/sentinel/chat-requirements`, {
     method: 'POST',
     headers,
     body: '{}',
@@ -92,17 +128,22 @@ export async function chatRequirements(opts = {}) {
   });
   if (!first.ok) await httpError(first, 'chat-requirements');
   const data = await first.json();
-  if (!data.proofofwork) return data;
+  if (!data.proofofwork) {
+    sentinelCache.set(cacheKey, { data, expiresAt: Date.now() + SENTINEL_TTL_MS });
+    return data;
+  }
 
-  const answer = solveProofOfWork(data);
-  const second = await fetch(`${baseUrl(opts)}${prefix}/sentinel/chat-requirements`, {
+  const answer = await solveProofOfWork(data);
+  const second = await req(opts, `${baseUrl(opts)}${prefix}/sentinel/chat-requirements`, {
     method: 'POST',
     headers,
     body: JSON.stringify({ proofofwork: answer }),
     signal: opts.signal,
   });
   if (!second.ok) await httpError(second, 'chat-requirements(pow)');
-  return second.json();
+  const result = await second.json();
+  sentinelCache.set(cacheKey, { data: result, expiresAt: Date.now() + SENTINEL_TTL_MS });
+  return result;
 }
 
 export function requireToken(opts) {
@@ -146,7 +187,7 @@ export async function uploadFile(data, opts = {}) {
   const { prefix } = identity(opts);
   const sup = await chatRequirements(opts);
 
-  const created = await fetch(`${baseUrl(opts)}${prefix}/files`, {
+  const created = await req(opts, `${baseUrl(opts)}${prefix}/files`, {
     method: 'POST',
     headers: baseHeaders(opts, {
       'content-type': 'application/json',
@@ -162,7 +203,7 @@ export async function uploadFile(data, opts = {}) {
   if (!created.ok) await httpError(created, 'files');
   const meta = await created.json();
 
-  const put = await fetch(meta.upload_url, {
+  const put = await req(opts, meta.upload_url, {
     method: 'PUT',
     headers: { 'x-ms-blob-type': 'BlockBlob', 'content-type': mimeType },
     body: buf,
@@ -170,7 +211,7 @@ export async function uploadFile(data, opts = {}) {
   });
   if (!put.ok) await httpError(put, 'upload PUT');
 
-  const fin = await fetch(`${baseUrl(opts)}${prefix}/files/${meta.file_id}/uploaded`, {
+  const fin = await req(opts, `${baseUrl(opts)}${prefix}/files/${meta.file_id}/uploaded`, {
     method: 'POST',
     headers: baseHeaders(opts, {
       'content-type': 'application/json',
@@ -197,7 +238,7 @@ export async function uploadFile(data, opts = {}) {
 export async function getFile(fileId, opts = {}) {
   const { prefix } = identity(opts);
   const clean = String(fileId).replace(/^(sediment|file-service):\/\//, '');
-  const res = await fetch(`${baseUrl(opts)}${prefix}/files/download/${clean}`, {
+  const res = await req(opts, `${baseUrl(opts)}${prefix}/files/download/${clean}`, {
     headers: baseHeaders(opts),
     signal: opts.signal,
   });
@@ -210,13 +251,37 @@ export async function downloadFile(fileId, opts = {}) {
   if (!info.download_url) {
     throw new UpstreamError('Upstream file has no download_url', { status: 502, code: 'download_unavailable' });
   }
-  const res = await fetch(info.download_url, { headers: baseHeaders(opts), signal: opts.signal });
+  let target = info.download_url;
+  let res = null;
+  for (let hop = 0; hop < 4; hop += 1) {
+    let validated;
+    try {
+      validated = await assertPublicHttpUrl(target, { allowPrivate: Boolean(opts.allowPrivateUrls) });
+    } catch (error) {
+      throw new UpstreamError(error.message, { status: 502, code: 'download_url_blocked', retryable: false });
+    }
+    const headers = { 'user-agent': opts.userAgent ?? UA };
+    if (trustedDownloadHost(validated.hostname)) Object.assign(headers, baseHeaders(opts));
+    res = await req(opts, validated.toString(), {
+      headers,
+      signal: opts.signal,
+      redirect: 'manual',
+    });
+    if ([301, 302, 303, 307, 308].includes(res.status)) {
+      const location = res.headers.get('location');
+      if (!location) throw new UpstreamError('Download redirect without location', { status: 502 });
+      target = new URL(location, validated).toString();
+      continue;
+    }
+    break;
+  }
+  if (!res) throw new UpstreamError('Download failed', { status: 502 });
   if (!res.ok) await httpError(res, 'download');
   return {
     buffer: Buffer.from(await res.arrayBuffer()),
     fileName: info.file_name ?? null,
     mimeType: info.mime_type ?? null,
-    url: info.download_url,
+    url: target,
   };
 }
 
@@ -296,6 +361,7 @@ async function* sseLines(stream) {
   let buffer = '';
   for await (const chunk of stream) {
     buffer += decoder.decode(chunk, { stream: true });
+    buffer = buffer.replace(/\r\n/g, '\n');
     let index;
     while ((index = buffer.indexOf('\n\n')) !== -1) {
       const event = buffer.slice(0, index);
@@ -308,6 +374,7 @@ async function* sseLines(stream) {
       if (data) yield data;
     }
   }
+  buffer = buffer.replace(/\r\n/g, '\n');
   const tail = buffer.trim();
   if (tail) {
     const data = tail
@@ -479,7 +546,7 @@ export async function* streamConversation(input, images, opts = {}) {
   });
 
   const send = () =>
-    fetch(`${baseUrl(opts)}${prefix}/f/conversation`, {
+    req(opts, `${baseUrl(opts)}${prefix}/f/conversation`, {
       method: 'POST',
       headers,
       body: JSON.stringify(buildBody(input, images, opts)),
@@ -488,6 +555,7 @@ export async function* streamConversation(input, images, opts = {}) {
 
   let res = await send();
   if (res.status === 401 || res.status === 403) {
+    invalidateSentinel(opts);
     const fresh = await chatRequirements(opts);
     headers['openai-sentinel-chat-requirements-token'] = fresh.token;
     try {

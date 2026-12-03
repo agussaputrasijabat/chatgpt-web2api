@@ -43,6 +43,7 @@ export function errorPayload(error) {
 export function publicOrigin(request, config) {
   if (config?.publicBaseUrl) return config.publicBaseUrl;
   const url = new URL(request.url);
+  if (!config?.trustProxy) return `${url.protocol}//${url.host}`;
   const forwardedProto = request.headers.get('x-forwarded-proto');
   const forwardedHost = request.headers.get('x-forwarded-host');
   const proto = forwardedProto?.split(',')[0]?.trim() || url.protocol.replace(':', '');
@@ -50,15 +51,40 @@ export function publicOrigin(request, config) {
   return `${proto}://${host}`;
 }
 
-export async function readJson(request, limit = 10 * 1024 * 1024) {
+export async function readRawBody(request, limit = 10 * 1024 * 1024) {
   const declared = Number(request.headers.get('content-length') ?? 0);
   if (declared && declared > limit) {
     throw new HttpError(`Request body too large (${declared} bytes, limit ${limit})`, { status: 413 });
   }
-  const text = await request.text();
-  if (text.length > limit) {
-    throw new HttpError(`Request body too large (${text.length} bytes, limit ${limit})`, { status: 413 });
+  if (!request.body) return Buffer.alloc(0);
+
+  const reader = request.body.getReader();
+  const chunks = [];
+  let size = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      size += value.byteLength;
+      if (size > limit) {
+        await reader.cancel().catch(() => {});
+        throw new HttpError(`Request body too large (limit ${limit} bytes)`, { status: 413 });
+      }
+      chunks.push(Buffer.from(value));
+    }
+  } finally {
+    try {
+      reader.releaseLock();
+    } catch {
+      /* already released */
+    }
   }
+  return Buffer.concat(chunks);
+}
+
+export async function readJson(request, limit = 10 * 1024 * 1024) {
+  const buffer = await readRawBody(request, limit);
+  const text = buffer.toString('utf8');
   if (!text.trim()) return {};
   try {
     return JSON.parse(text);
@@ -68,13 +94,14 @@ export async function readJson(request, limit = 10 * 1024 * 1024) {
 }
 
 export async function readFormData(request, limit = 32 * 1024 * 1024) {
-  const declared = Number(request.headers.get('content-length') ?? 0);
-  if (declared && declared > limit) {
-    throw new HttpError(`Upload too large (${declared} bytes, limit ${limit})`, { status: 413 });
-  }
-  const buffer = Buffer.from(await request.arrayBuffer());
-  if (buffer.length > limit) {
-    throw new HttpError(`Upload too large (${buffer.length} bytes, limit ${limit})`, { status: 413 });
+  let buffer;
+  try {
+    buffer = await readRawBody(request, limit);
+  } catch (error) {
+    if (error instanceof HttpError && error.status === 413) {
+      throw new HttpError(error.message.replace('Request body', 'Upload'), { status: 413 });
+    }
+    throw error;
   }
   const headers = new Headers(request.headers);
   headers.delete('content-length');

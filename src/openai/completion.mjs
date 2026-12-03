@@ -1,6 +1,8 @@
 import crypto from 'node:crypto';
 import { HttpError } from '../lib/http.mjs';
 import { createToolParser } from './tools.mjs';
+import { proxyCooldownFor } from '../proxy.mjs';
+import { assertPublicHttpUrl } from '../lib/net-guard.mjs';
 import { streamConversation, uploadFile as uploadUpstreamFile, TurnState, UpstreamError } from '../upstream/chatgpt.mjs';
 
 const MAX_IMAGE_BYTES = 20 * 1024 * 1024;
@@ -46,6 +48,25 @@ function isRetryable(error) {
   return true;
 }
 
+export function shouldPenalizeAccount(error) {
+  if (error instanceof HttpError) return false;
+  if (error?.name === 'AbortError' || error?.name === 'TimeoutError') return false;
+  if (error instanceof UpstreamError) {
+    return error.status === 401 || error.status === 403 || error.status === 429 || error.status >= 500;
+  }
+  return false;
+}
+
+function shouldPenalizeProxy(error) {
+  if (error instanceof HttpError) return false;
+  if (error?.name === 'AbortError' || error?.name === 'TimeoutError') return false;
+  if (error instanceof UpstreamError) {
+    if (error.status === 429) return false;
+    return error.status === 403 || error.status === 407 || error.status === 451 || error.status >= 500;
+  }
+  return true;
+}
+
 export function normalizeError(error) {
   if (error instanceof HttpError) return error;
   if (error?.name === 'TimeoutError' || error?.code === 'ETIMEDOUT') {
@@ -67,7 +88,7 @@ export function normalizeError(error) {
         code: 'upstream_rate_limited',
       });
     }
-    return new HttpError(error.message, { status: 502, code: 'upstream_error' });
+    return new HttpError('Upstream request failed', { status: 502, code: 'upstream_error' });
   }
   return new HttpError(error?.message || 'Upstream failure', { status: 502, code: 'upstream_error' });
 }
@@ -88,35 +109,54 @@ function parseDataUri(uri, fallbackName = 'image') {
   return { buffer, mimeType, name: fallbackName };
 }
 
-async function fetchBytes(url, signal) {
-  if (!/^https?:\/\//i.test(url)) {
-    throw new HttpError('Only http(s) URLs are supported for remote assets', { status: 400, code: 'invalid_url' });
+async function fetchBytes(url, signal, allowPrivate) {
+  let current = url;
+
+  for (let hop = 0; hop < 4; hop += 1) {
+    let target;
+    try {
+      target = await assertPublicHttpUrl(current, { allowPrivate });
+    } catch (error) {
+      throw new HttpError(error.message, { status: 400, code: 'asset_url_blocked' });
+    }
+    const response = await fetch(target, {
+      signal: combineSignals([signal, AbortSignal.timeout(15000)]),
+      redirect: 'manual',
+      headers: { 'user-agent': 'chatgpt-web2api/1.0' },
+    });
+
+    if ([301, 302, 303, 307, 308].includes(response.status)) {
+      const location = response.headers.get('location');
+      if (!location) {
+        throw new HttpError('Remote asset redirect without a location', { status: 400, code: 'asset_fetch_failed' });
+      }
+      current = new URL(location, target).toString();
+      continue;
+    }
+
+    if (!response.ok) {
+      throw new HttpError('Failed to fetch remote asset', { status: 400, code: 'asset_fetch_failed' });
+    }
+    const declared = Number(response.headers.get('content-length') ?? 0);
+    if (declared > MAX_IMAGE_BYTES) {
+      throw new HttpError('Remote asset is too large', { status: 413, code: 'asset_too_large' });
+    }
+    const buffer = Buffer.from(await response.arrayBuffer());
+    if (buffer.length > MAX_IMAGE_BYTES) {
+      throw new HttpError('Remote asset is too large', { status: 413, code: 'asset_too_large' });
+    }
+    const mimeType = response.headers.get('content-type')?.split(';')[0]?.trim() || 'application/octet-stream';
+    return { buffer, mimeType };
   }
-  const response = await fetch(url, {
-    signal,
-    redirect: 'follow',
-    headers: { 'user-agent': 'chatgpt-web2api/1.0' },
-  });
-  if (!response.ok) {
-    throw new HttpError(`Failed to fetch remote asset (HTTP ${response.status})`, { status: 400, code: 'asset_fetch_failed' });
-  }
-  const declared = Number(response.headers.get('content-length') ?? 0);
-  if (declared > MAX_IMAGE_BYTES) {
-    throw new HttpError('Remote asset is too large', { status: 413, code: 'asset_too_large' });
-  }
-  const buffer = Buffer.from(await response.arrayBuffer());
-  if (buffer.length > MAX_IMAGE_BYTES) {
-    throw new HttpError('Remote asset is too large', { status: 413, code: 'asset_too_large' });
-  }
-  const mimeType = response.headers.get('content-type')?.split(';')[0]?.trim() || 'application/octet-stream';
-  return { buffer, mimeType };
+
+  throw new HttpError('Too many redirects fetching remote asset', { status: 400, code: 'asset_fetch_failed' });
 }
 
-async function loadAsset(input, signal) {
+async function loadAsset(input, signal, allowPrivate) {
   if (!input) throw new HttpError('Invalid asset', { status: 400 });
   if (input.kind === 'data') return parseDataUri(input.value, input.name ?? 'asset');
   if (input.kind === 'url') {
-    const fetched = await fetchBytes(input.value, signal);
+    const fetched = await fetchBytes(input.value, signal, allowPrivate);
     return { ...fetched, name: input.name ?? 'asset' };
   }
   throw new HttpError(`Unsupported asset source: ${input.kind}`, { status: 400 });
@@ -145,7 +185,7 @@ export class UploadCache {
   }
 }
 
-async function prepareImages(images, account, { baseUrl, uploadCache, signal, fileStore }) {
+async function prepareImages(images, account, { baseUrl, uploadCache, signal, fileStore, proxy, allowPrivateUrls }) {
   if (!images?.length) return [];
   if (!account) {
     throw new HttpError('Vision requires a logged-in ChatGPT account. Set CHATGPT_TOKEN or CHATGPT_SESSION_FILE.', {
@@ -171,7 +211,7 @@ async function prepareImages(images, account, { baseUrl, uploadCache, signal, fi
       mimeType = item.mime_type;
       name = item.filename;
     } else {
-      const loaded = await loadAsset(image, signal);
+      const loaded = await loadAsset(image, signal, allowPrivateUrls);
       buffer = loaded.buffer;
       mimeType = loaded.mimeType;
       name = loaded.name;
@@ -180,7 +220,7 @@ async function prepareImages(images, account, { baseUrl, uploadCache, signal, fi
     if (buffer.length > MAX_IMAGE_BYTES) {
       throw new HttpError(`Image exceeds ${MAX_IMAGE_BYTES} bytes`, { status: 413, code: 'image_too_large' });
     }
-    const cacheKey = `${account.id}:img:${sha256(buffer)}`;
+    const cacheKey = `${account.id}:${account.accountId ?? ''}:img:${sha256(buffer)}`;
     let meta = uploadCache.get(cacheKey);
     if (!meta) {
       const uploaded = await uploadUpstreamFile(buffer, {
@@ -192,6 +232,7 @@ async function prepareImages(images, account, { baseUrl, uploadCache, signal, fi
         mimeType: mimeType ?? 'image/png',
         useCase: 'multimodal',
         signal,
+        proxy,
       });
       meta = {
         fileId: uploaded.fileId,
@@ -208,7 +249,7 @@ async function prepareImages(images, account, { baseUrl, uploadCache, signal, fi
   return prepared;
 }
 
-async function prepareAttachments(attachments, account, { baseUrl, uploadCache, fileStore, signal }) {
+async function prepareAttachments(attachments, account, { baseUrl, uploadCache, fileStore, signal, proxy, allowPrivateUrls }) {
   if (!attachments?.length) return [];
   if (!account) {
     throw new HttpError('File attachments require a logged-in ChatGPT account. Set CHATGPT_TOKEN or CHATGPT_SESSION_FILE.', {
@@ -243,7 +284,7 @@ async function prepareAttachments(attachments, account, { baseUrl, uploadCache, 
       mimeType = item.mime_type;
       name = item.filename;
     } else {
-      const loaded = await loadAsset(attachment, signal);
+      const loaded = await loadAsset(attachment, signal, allowPrivateUrls);
       buffer = loaded.buffer;
       mimeType = loaded.mimeType;
       name = loaded.name;
@@ -253,7 +294,7 @@ async function prepareAttachments(attachments, account, { baseUrl, uploadCache, 
       throw new HttpError(`Attachment exceeds ${MAX_ATTACHMENT_BYTES} bytes`, { status: 413, code: 'attachment_too_large' });
     }
 
-    const cacheKey = `${account.id}:file:${sha256(buffer)}`;
+    const cacheKey = `${account.id}:${account.accountId ?? ''}:file:${sha256(buffer)}`;
     let meta = uploadCache.get(cacheKey);
     if (!meta) {
       const useCase = mimeType.startsWith('image/') ? 'multimodal' : 'my_files';
@@ -266,6 +307,7 @@ async function prepareAttachments(attachments, account, { baseUrl, uploadCache, 
         mimeType,
         useCase,
         signal,
+        proxy,
       });
       meta = { fileId: uploaded.fileId, name, mimeType, size: buffer.length };
       uploadCache.set(cacheKey, meta);
@@ -278,22 +320,35 @@ async function prepareAttachments(attachments, account, { baseUrl, uploadCache, 
   return prepared;
 }
 
-export async function withAccount(pool, fn) {
-  const total = Math.max(1, pool.size);
-  const tried = new Set();
+export async function withAccount(pool, fn, { proxyPool } = {}) {
+  const accountCount = Math.max(1, pool.size);
+  const proxyCount = proxyPool?.size ?? 0;
+  const maxAttempts = Math.min(5, Math.max(accountCount, proxyCount > 1 ? Math.min(3, proxyCount) : 1));
+  const triedAccounts = new Set();
+  const triedProxies = new Set();
   let lastError = null;
 
-  for (let attempt = 0; attempt < total; attempt += 1) {
-    const account = pool.pick(tried);
-    if (pool.size && !account) break;
-    if (account) tried.add(account.id);
+  for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+    const account = pool.pick(accountCount > 1 ? triedAccounts : new Set());
+    if (accountCount > 1 && !account) break;
+    if (account && accountCount > 1) triedAccounts.add(account.id);
+
+    let proxy = proxyPool ? proxyPool.pick(account?.id ?? null, triedProxies) : null;
+    if (!proxy && proxyCount > 0) proxy = proxyPool.pick(account?.id ?? null, new Set());
+    if (!proxy && proxyCount > 0) {
+      throw new HttpError('No outbound proxy available', { status: 503, code: 'no_proxy' });
+    }
+    if (proxy && proxyCount > 1) triedProxies.add(proxy.id);
+
     try {
-      const result = await fn(account);
+      const result = await fn(account, { proxy });
       if (account) pool.reward(account);
-      return { result, account };
+      proxyPool?.reward(proxy);
+      return { result, account, proxy };
     } catch (error) {
-      if (account) pool.penalize(account, cooldownFor(error));
-      if (isRetryable(error) && attempt < total - 1) {
+      if (account && shouldPenalizeAccount(error)) pool.penalize(account, cooldownFor(error));
+      if (proxy && shouldPenalizeProxy(error)) proxyPool.penalize(proxy, proxyCooldownFor(error));
+      if (isRetryable(error) && attempt < maxAttempts - 1) {
         lastError = error;
         continue;
       }
@@ -324,16 +379,37 @@ export async function runCompletion(options) {
     onToolCall,
     uploadCache,
     fileStore,
+    proxyPool,
+    allowPrivateUrls = false,
   } = options;
 
-  const total = Math.max(1, pool.size);
-  const tried = new Set();
+  const deadline = timeoutMs > 0 ? Date.now() + timeoutMs : 0;
+  const remainingMs = () => (deadline ? deadline - Date.now() : 0);
+
+  const accountCount = Math.max(1, pool.size);
+  const proxyCount = proxyPool?.size ?? 0;
+  const maxAttempts = Math.min(5, Math.max(accountCount, proxyCount > 1 ? Math.min(3, proxyCount) : 1));
+  const triedAccounts = new Set();
+  const triedProxies = new Set();
   let lastError = null;
 
-  for (let attempt = 0; attempt < total; attempt += 1) {
-    const account = pool.pick(tried);
-    if (pool.size && !account) break;
-    if (account) tried.add(account.id);
+  for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+    const account = pool.pick(accountCount > 1 ? triedAccounts : new Set());
+    if (accountCount > 1 && !account) break;
+    if (account && accountCount > 1) triedAccounts.add(account.id);
+
+    let proxy = proxyPool ? proxyPool.pick(account?.id ?? null, triedProxies) : null;
+    if (!proxy && proxyCount > 0) proxy = proxyPool.pick(account?.id ?? null, new Set());
+    if (!proxy && proxyCount > 0) {
+      throw new HttpError('No outbound proxy available', { status: 503, code: 'no_proxy' });
+    }
+    if (proxy && proxyCount > 1) triedProxies.add(proxy.id);
+
+    const left = remainingMs();
+    if (deadline && left <= 0) {
+      throw new HttpError('Upstream request timed out', { status: 504, code: 'upstream_timeout' });
+    }
+    const prepSignal = combineSignals([signal, deadline ? AbortSignal.timeout(Math.max(1, left)) : null]);
 
     let emitted = false;
 
@@ -341,15 +417,24 @@ export async function runCompletion(options) {
       const preparedImages = await prepareImages(images, account, {
         baseUrl,
         uploadCache,
-        signal,
+        signal: prepSignal,
         fileStore,
+        proxy,
+        allowPrivateUrls,
       });
-      const preparedAttachments = await prepareAttachments(attachments, account, { baseUrl, uploadCache, fileStore, signal });
+      const preparedAttachments = await prepareAttachments(attachments, account, {
+        baseUrl,
+        uploadCache,
+        fileStore,
+        signal: prepSignal,
+        proxy,
+        allowPrivateUrls,
+      });
 
       const credentials = account
         ? { account, accessToken: account.token, accountId: account.accountId }
         : {};
-      const composed = combineSignals([signal, timeoutMs > 0 ? AbortSignal.timeout(timeoutMs) : null]);
+      const composed = combineSignals([signal, deadline ? AbortSignal.timeout(Math.max(1, remainingMs())) : null]);
 
       const state = new TurnState();
       const parser = createToolParser({ functions: tools, toolChoice, stop });
@@ -401,6 +486,7 @@ export async function runCompletion(options) {
         deepResearch,
         attachments: preparedAttachments,
         signal: composed,
+        proxy,
       })) {
         state.apply(event);
         flush();
@@ -411,6 +497,7 @@ export async function runCompletion(options) {
       for (const match of parsed.text.matchAll(/https?:\/\/[^\s)\]>"']+/g)) state.addSource(match[0]);
 
       if (account) pool.reward(account);
+      proxyPool?.reward(proxy);
 
       return {
         text: parsed.text,
@@ -421,10 +508,12 @@ export async function runCompletion(options) {
         conversationId: state.conversationId,
         parentMessageId: state.lastAssistantId,
         account: account ? { id: account.id, label: account.label } : null,
+        proxy: proxy ? { id: proxy.id, label: proxy.label } : null,
       };
     } catch (error) {
-      if (account) pool.penalize(account, cooldownFor(error));
-      if (!emitted && isRetryable(error) && attempt < total - 1) {
+      if (account && shouldPenalizeAccount(error)) pool.penalize(account, cooldownFor(error));
+      if (proxy && shouldPenalizeProxy(error)) proxyPool.penalize(proxy, proxyCooldownFor(error));
+      if (!emitted && isRetryable(error) && attempt < maxAttempts - 1) {
         lastError = error;
         continue;
       }

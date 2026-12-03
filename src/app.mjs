@@ -9,6 +9,20 @@ import { filesRoutes } from './routes/files.mjs';
 import { modelsRoutes } from './routes/models.mjs';
 import { healthRoutes } from './routes/health.mjs';
 
+function corsOrigin(config) {
+  if (config.corsOrigin === '*') return true;
+  const configured = String(config.corsOrigin || '')
+    .split(',')
+    .map((value) => value.trim())
+    .filter(Boolean);
+  return (request) => {
+    const origin = request.headers.get('origin');
+    if (!origin) return true;
+    if (configured.length) return configured.includes(origin);
+    return /^https?:\/\/(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$/.test(origin);
+  };
+}
+
 const ENDPOINTS = [
   ['POST', '/v1/chat/completions', 'OpenAI chat completions (stream + tools)'],
   ['POST', '/v1/responses', 'OpenAI Responses API (function + custom tools)'],
@@ -77,7 +91,7 @@ export function createApp(ctx) {
   return new Elysia({ name: 'chatgpt-web2api' })
     .use(
       cors({
-        origin: ctx.config.corsOrigin === '*' ? true : ctx.config.corsOrigin.split(',').map((value) => value.trim()),
+        origin: corsOrigin(ctx.config),
         methods: ['GET', 'POST', 'DELETE', 'OPTIONS'],
         allowedHeaders: true,
         exposeHeaders: true,

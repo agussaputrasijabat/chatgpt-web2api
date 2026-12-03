@@ -141,18 +141,20 @@ export class AccountPool {
   reward(account) {
     if (!account) return;
     account.failures = 0;
+    account.cooldownUntil = 0;
   }
 
   describe() {
     const accounts = this.list();
     return accounts.map((account) => {
       const plan = getPlan({ accessToken: account.token });
+      const email = account.email ?? plan.email ?? null;
       return {
         id: account.id,
         label: account.label,
         source: account.source,
-        account_id: account.accountId,
-        email: account.email ?? plan.email ?? null,
+        account_id: account.accountId ? `${String(account.accountId).slice(0, 8)}…` : null,
+        email: email ? `${String(email).split('@')[0].slice(0, 1)}***@${String(email).split('@')[1] ?? ''}` : null,
         plan: plan.plan ?? null,
         valid: plan.valid,
         expires_at: plan.expiresAt ? new Date(plan.expiresAt).toISOString() : null,

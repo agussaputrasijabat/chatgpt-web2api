@@ -8,6 +8,8 @@ const DEFAULT_RESPONSE_STYLE = [
 
 const env = process.env;
 
+import { maskProxyUrl } from './proxy.mjs';
+
 function number(name, fallback) {
   const raw = env[name];
   if (raw == null || raw === '') return fallback;
@@ -56,8 +58,7 @@ const MODEL_ALIASES = {
   'chatgpt-4o-latest': 'gpt-4o',
 };
 
-function parseModelMap() {
-  const raw = env.MODEL_MAP;
+function parseModelMap() {  const raw = env.MODEL_MAP;
   if (!raw) return {};
   try {
     const parsed = JSON.parse(raw);
@@ -72,6 +73,61 @@ const modelMap = parseModelMap();
 const defaultModel = (env.DEFAULT_MODEL || 'auto').toLowerCase();
 const passthrough = (env.MODEL_PASSTHROUGH || 'curated').toLowerCase();
 
+const PROXY_PROTOCOLS = new Set(['http:', 'https:', 'socks:', 'socks4:', 'socks5:']);
+
+function parseProxies(raw) {
+  const errors = [];
+  const items = [];
+  const text = (raw || '').trim();
+  if (!text) return { proxies: [], errors };
+
+  if (text.startsWith('[')) {
+    try {
+      const parsed = JSON.parse(text);
+      if (!Array.isArray(parsed)) throw new Error('expected an array');
+      for (const item of parsed) items.push(typeof item === 'string' ? { url: item } : item);
+    } catch (error) {
+      errors.push(`CHATGPT_PROXIES is not valid JSON: ${error.message}`);
+      return { proxies: [], errors };
+    }
+  } else {
+    for (const line of text.split(/\r?\n/)) {
+      const value = line.trim();
+      if (!value || value.startsWith('#')) continue;
+      const separator = value.indexOf('|');
+      if (separator > 0 && value.slice(separator + 1).includes('://')) {
+        items.push({ label: value.slice(0, separator).trim(), url: value.slice(separator + 1).trim() });
+      } else {
+        items.push({ url: value });
+      }
+    }
+  }
+
+  const proxies = [];
+  items.forEach((item, index) => {
+    const rawUrl = typeof item === 'string' ? item : item?.url;
+    if (!rawUrl) return;
+    try {
+      const url = new URL(rawUrl);
+      if (!PROXY_PROTOCOLS.has(url.protocol)) {
+        errors.push(`unsupported proxy protocol ${url.protocol} (${maskProxyUrl(rawUrl)})`);
+        return;
+      }
+      proxies.push({
+        id: item.id ?? `proxy-${index + 1}`,
+        label: item.label ?? item.id ?? `proxy-${index + 1}`,
+        url: url.toString(),
+      });
+    } catch {
+      errors.push(`invalid proxy URL: ${maskProxyUrl(rawUrl)}`);
+    }
+  });
+
+  return { proxies, errors };
+}
+
+const parsedProxies = parseProxies(env.CHATGPT_PROXIES);
+
 export function resolveModel(requested) {
   const name = typeof requested === 'string' && requested.trim() ? requested.trim().toLowerCase() : defaultModel;
   const stripped = name.replace(/^(openai|azure|chatgpt)\//, '');
@@ -85,10 +141,10 @@ export function resolveModel(requested) {
 }
 
 export const config = {
-  host: env.HOST || '0.0.0.0',
+  host: env.HOST || '127.0.0.1',
   port: number('PORT', 8787),
   apiKeys: list('API_KEYS').length ? list('API_KEYS') : list('API_KEY'),
-  corsOrigin: env.CORS_ORIGIN || '*',
+  corsOrigin: env.CORS_ORIGIN ?? '',
   publicBaseUrl: (env.PUBLIC_BASE_URL || '').replace(/\/+$/, ''),
   sessionFile: env.CHATGPT_SESSION_FILE || '',
   defaultModel,
@@ -105,4 +161,10 @@ export const config = {
   uploadCacheSize: number('UPLOAD_CACHE_SIZE', 200),
   logLevel: (env.LOG_LEVEL || 'info').toLowerCase(),
   baseUrl: (env.CHATGPT_BASE_URL || 'https://android.chat.openai.com').replace(/\/+$/, ''),
+  proxies: parsedProxies.proxies,
+  proxyErrors: parsedProxies.errors,
+  proxyStrategy: (env.PROXY_STRATEGY || 'round-robin').toLowerCase() === 'random' ? 'random' : 'round-robin',
+  proxyStickyAccount: bool('PROXY_STICKY_ACCOUNT', false),
+  allowPrivateUrls: bool('ALLOW_PRIVATE_URLS', false),
+  trustProxy: bool('TRUST_PROXY', false),
 };

@@ -44,6 +44,7 @@ export class FileStore {
   }
 
   filePath(id) {
+    if (!/^file-[a-f0-9]{24}$/.test(String(id))) throw new Error('Invalid file id');
     return path.join(this.dir, `${id}.bin`);
   }
 

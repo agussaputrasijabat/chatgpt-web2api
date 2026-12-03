@@ -57,7 +57,7 @@ export function prepareTurn(ctx, request) {
   };
 }
 
-export async function executeTurn(ctx, prepared, { signal, onText, onReasoning, onToolCall } = {}) {
+export async function executeTurn(ctx, prepared, { signal, onText, onReasoning, onToolCall, timeoutMs } = {}) {
   return runCompletion({
     pool: ctx.pool,
     baseUrl: ctx.config.baseUrl,
@@ -71,9 +71,11 @@ export async function executeTurn(ctx, prepared, { signal, onText, onReasoning, 
     toolChoice: prepared.toolChoice,
     stop: prepared.stop,
     signal,
-    timeoutMs: ctx.config.requestTimeoutMs,
+    timeoutMs: timeoutMs ?? ctx.config.requestTimeoutMs,
     uploadCache: ctx.uploadCache,
     fileStore: ctx.fileStore,
+    proxyPool: ctx.proxies,
+    allowPrivateUrls: ctx.config.allowPrivateUrls,
     onText,
     onReasoning,
     onToolCall,
@@ -87,9 +89,11 @@ export function isForcedToolChoice(toolChoice) {
 }
 
 export async function executeWithForcedRetry(ctx, prepared, { signal, allowRetry = true } = {}) {
+  const started = Date.now();
   const first = await executeTurn(ctx, prepared, { signal });
   if (!allowRetry || first.calls.length || !isForcedToolChoice(prepared.toolChoice)) return first;
 
+  const remaining = Math.max(5000, (ctx.config.requestTimeoutMs ?? 300000) - (Date.now() - started));
   ctx.log.warn('forced tool_choice produced no tool call; retrying once');
   return executeTurn(
     ctx,
@@ -97,6 +101,6 @@ export async function executeWithForcedRetry(ctx, prepared, { signal, allowRetry
       ...prepared,
       prompt: `${prepared.prompt}\n\nYour previous reply did not include a tool call. You MUST output only a <tool_call> block now, with no plain text.`,
     },
-    { signal },
+    { signal, timeoutMs: remaining },
   );
 }

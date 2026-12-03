@@ -10,13 +10,14 @@ import {
   downloadFile as upstreamDownload,
 } from '../upstream/chatgpt.mjs';
 
-function credentials(account, config, signal) {
+function credentials(account, config, signal, proxy) {
   return {
     account,
     accessToken: account.token,
     accountId: account.accountId,
     baseUrl: config.baseUrl,
     signal,
+    proxy,
   };
 }
 
@@ -42,12 +43,12 @@ function sizeHint(size, prompt) {
   return `${prompt}\n\nRender the image with a ${ratio} aspect ratio.`;
 }
 
-async function materialize(ctx, request, account, images, responseFormat, n) {
+async function materialize(ctx, request, account, images, responseFormat, n, proxy) {
   const origin = publicOrigin(request, ctx.config);
   const data = [];
 
   for (const image of images.slice(0, n)) {
-    const download = await upstreamDownload(image.fileId, credentials(account, ctx.config));
+    const download = await upstreamDownload(image.fileId, credentials(account, ctx.config, undefined, proxy));
     const mimeType = download.mimeType?.startsWith('image/') ? download.mimeType : 'image/png';
     const stored = ctx.fileStore.add({
       buffer: download.buffer,
@@ -85,18 +86,18 @@ export function imagesRoutes(ctx) {
         const responseFormat = body.response_format === 'b64_json' ? 'b64_json' : 'url';
         const prompt = sizeHint(body.size, body.prompt);
 
-        const { result } = await withAccount(ctx.pool, async (account) => {
+        const { result } = await withAccount(ctx.pool, async (account, { proxy }) => {
           requireAccount(account);
           const images = [];
           for (let index = 0; index < n; index += 1) {
-            const generated = await upstreamGenerate(prompt, credentials(account, ctx.config, request.signal));
+            const generated = await upstreamGenerate(prompt, credentials(account, ctx.config, request.signal, proxy));
             if (!generated.images?.length) {
               throw new HttpError('ChatGPT returned no image for this prompt', { status: 502, code: 'no_image' });
             }
             images.push(...generated.images);
           }
-          return materialize(ctx, request, account, images, responseFormat, n);
-        });
+          return materialize(ctx, request, account, images, responseFormat, n, proxy);
+        }, { proxyPool: ctx.proxies });
 
         return {
           created: Math.floor(Date.now() / 1000),
@@ -128,10 +129,10 @@ export function imagesRoutes(ctx) {
         const size = typeof form.get('size') === 'string' ? form.get('size') : null;
         const n = Math.min(Math.max(Number(form.get('n') ?? 1) || 1, 1), 4);
 
-        const { result } = await withAccount(ctx.pool, async (account) => {
+        const { result } = await withAccount(ctx.pool, async (account, { proxy }) => {
           requireAccount(account);
           const uploaded = await upstreamUpload(buffer, {
-            ...credentials(account, ctx.config, request.signal),
+            ...credentials(account, ctx.config, request.signal, proxy),
             name,
             mimeType,
             useCase: 'multimodal',
@@ -146,13 +147,13 @@ export function imagesRoutes(ctx) {
               height: uploaded.height,
             },
             sizeHint(size, prompt),
-            credentials(account, ctx.config, request.signal),
+            credentials(account, ctx.config, request.signal, proxy),
           );
           if (!edited.images?.length) {
             throw new HttpError('ChatGPT returned no image for this edit', { status: 502, code: 'no_image' });
           }
-          return materialize(ctx, request, account, edited.images, responseFormat, n);
-        });
+          return materialize(ctx, request, account, edited.images, responseFormat, n, proxy);
+        }, { proxyPool: ctx.proxies });
 
         return {
           created: Math.floor(Date.now() / 1000),

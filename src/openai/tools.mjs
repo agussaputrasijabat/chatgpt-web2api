@@ -109,12 +109,22 @@ function overlaps(ranges, start, end) {
 function findUnclosedStart(text) {
   let cut = null;
 
-  const tagOpens = [...text.matchAll(/<tool_calls?>/gi)].map((match) => match.index);
+  const tagOpenMatches = [...text.matchAll(/<tool_calls?>/gi)];
   const tagCloses = [...text.matchAll(/<\/tool_calls?>/gi)].map((match) => match.index);
-  if (tagOpens.length) {
-    const lastOpen = tagOpens[tagOpens.length - 1];
-    const lastClose = tagCloses.length ? tagCloses[tagCloses.length - 1] : -1;
-    if (lastOpen > lastClose) cut = lastOpen;
+  if (tagOpenMatches.length) {
+    const lastMatch = tagOpenMatches[tagOpenMatches.length - 1];
+    const afterTag = text.slice(lastMatch.index + lastMatch[0].length);
+    const hasClose = tagCloses.some((index) => index > lastMatch.index);
+    // Only treat it as a real (unfinished) tool call when the payload looks like JSON,
+    // so a prose mention such as "write <tool_call> to invoke" is not truncated.
+    if (!hasClose && /^\s*[{[]/.test(afterTag)) cut = lastMatch.index;
+  }
+
+  const escapeOpens = [...text.matchAll(/<escape\b[^>]*>/gi)].map((match) => match.index);
+  if (escapeOpens.length) {
+    const lastOpen = escapeOpens[escapeOpens.length - 1];
+    const closes = [...text.matchAll(/<\/escape>/gi)].map((match) => match.index);
+    if (!closes.some((index) => index > lastOpen)) cut = cut == null ? lastOpen : Math.min(cut, lastOpen);
   }
 
   const fenceOpens = [...text.matchAll(/```(?:tool_calls?|tool|json)[ \t]*(?=\r?\n)/gi)].map((match) => match.index);
@@ -151,7 +161,7 @@ function holdPartialTag(text) {
 const BLOCK_TAGS =
   'row|box|title|caption|card|widget|ui|section|header|footer|columns?|grid|list|item|accordion|tabs?|carousel|timeline|callout|banner|panel|stack|group';
 const VOID_TAGS =
-  'icon|image|avatar|badge|chip|divider|spacer|spinner|progress|chart|canvas|map|video|audio|citation|weather';
+  'icon|image|avatar|badge|chip|divider|spacer|spinner|progress|chart|canvas|map|video|audio|citation|cite|weather';
 
 export function sanitizeAssistantText(input) {
   if (!input) return '';
@@ -159,10 +169,17 @@ export function sanitizeAssistantText(input) {
 
   for (let index = 0; index < segments.length; index += 2) {
     let text = segments[index];
+
+    const escapeOpens = [...text.matchAll(/<escape\b[^>]*>/gi)].map((match) => match.index);
+    if (escapeOpens.length) {
+      const lastOpen = escapeOpens[escapeOpens.length - 1];
+      const closes = [...text.matchAll(/<\/escape>/gi)].map((match) => match.index);
+      if (!closes.some((closeIndex) => closeIndex > lastOpen)) text = text.slice(0, lastOpen);
+    }
+
     text = text.replace(/<escape>[\s\S]*?<\/escape>/gi, '');
+    text = text.replace(/<cite\b[^>]*>[\s\S]*?<\/cite>/gi, '');
     text = text.replace(/<\/?escape\b[^>]*>/gi, '');
-    text = text.replace(/<tool_calls?>[\s\S]*?<\/tool_calls?>/gi, '');
-    text = text.replace(/<\/?tool_calls?>/gi, '');
     text = text.replace(/<\/?ui[-_][a-z0-9_-]+\b[^>]*>/gi, '\n');
     text = text.replace(new RegExp(`<(${VOID_TAGS})\\b[^>]*?\\/?>`, 'gi'), ' ');
     text = text.replace(new RegExp(`</?(${BLOCK_TAGS})\\b[^>]*>`, 'gi'), '\n');
@@ -275,7 +292,7 @@ export function createToolParser({ functions = [], toolChoice = 'auto', stop = [
       const tagPattern = /<tool_calls?>\s*([\s\S]*?)\s*<\/tool_calls?>/gi;
       let match;
       while ((match = tagPattern.exec(text))) {
-        const calls = callsFromPayload(match[1], { names, requireKnown: false, counter });
+        const calls = callsFromPayload(match[1], { names, requireKnown: true, counter });
         if (calls.length) entries.push({ start: match.index, end: match.index + match[0].length, calls });
       }
 

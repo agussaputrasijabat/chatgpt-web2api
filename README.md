@@ -18,6 +18,7 @@ Mendukung chat streaming, **function/tool calling penuh**, **Responses API**, we
 - **File** — upload, list, ambil metadata, download, delete; lampirkan ke chat lewat `file_id`.
 - **Image generation & edit** — URL hasil di-proxy oleh server (opsional bertanda tangan).
 - **Multi-akun** — round-robin + cooldown otomatis saat 401/403/429.
+- **Proxy pool** — rotasi egress (round-robin/random/sticky per akun) untuk semua trafik ChatGPT.
 - **Session auto-reload** — file session dibaca ulang saat berubah (mtime).
 - **Anti "intelligent UI"** — instruksi sistem + sanitizer agar output berupa Markdown polos yang bisa dibaca AI agent.
 - **Zero state per request** — riwayat chat di-flatten menjadi satu transcript; tidak ada state yang bisa bocor antar client.
@@ -104,6 +105,7 @@ CHATGPT_ACCOUNTS=main|eyJ...|3ba60ac5-...
 | `DELETE` | `/v1/files/:id` | Hapus file |
 | `GET` | `/v1/models` | List model |
 | `GET` | `/v1/accounts` | Status akun & plan |
+| `GET` | `/v1/proxies` | Status proxy egress (endpoint & kredensial disembunyikan) |
 | `GET` | `/health` | Health check |
 | `GET` | `/docs` | Dokumentasi OpenAPI (Scalar) |
 
@@ -212,7 +214,7 @@ curl http://127.0.0.1:8787/v1/responses \
 
 Sitasi muncul di `message.annotations` (`type: "url_citation"`).
 
-**Vision**:
+**Vision** (URL gambar harus publik; `ALLOW_PRIVATE_URLS=true` hanya untuk deployment lokal):
 
 ```json
 {
@@ -298,16 +300,21 @@ const res = await client.chat.completions.create({
 
 | Variabel | Default | Keterangan |
 |---|---|---|
-| `HOST` | `0.0.0.0` | Host listen |
+| `HOST` | `127.0.0.1` | Host listen (set `0.0.0.0` untuk akses jaringan) |
 | `PORT` | `8787` | Port |
 | `API_KEY` / `API_KEYS` | kosong | Jika diisi, client wajib `Authorization: Bearer` atau `X-Api-Key` |
-| `CORS_ORIGIN` | `*` | Origin yang diizinkan |
+| `CORS_ORIGIN` | kosong | Kosong = localhost saja, `*` = semua, atau daftar dipisah koma |
 | `PUBLIC_BASE_URL` | dari request | Base URL untuk link gambar |
 | `CHATGPT_SESSION_FILE` | `.data/session.json` / `session.json` | File session (auto-reload) |
 | `CHATGPT_TOKEN` | — | JWT langsung |
 | `CHATGPT_ACCOUNT_ID` | dari JWT | Account ID (multi-workspace) |
 | `CHATGPT_ACCOUNTS` | — | Multi-akun (JSON atau `label\|token\|id` per baris) |
 | `CHATGPT_BASE_URL` | `https://android.chat.openai.com` | Untuk testing/mirror |
+| `ALLOW_PRIVATE_URLS` | `false` | Izinkan fetch URL gambar/file ke IP privat (matikan di publik) |
+| `TRUST_PROXY` | `false` | Percaya header `X-Forwarded-*` (hanya di belakang reverse proxy) |
+| `CHATGPT_PROXIES` | — | Daftar proxy (baris `label\|url` atau JSON array) |
+| `PROXY_STRATEGY` | `round-robin` | `round-robin` / `random` |
+| `PROXY_STICKY_ACCOUNT` | `false` | Ikat satu akun ke satu proxy |
 | `DEFAULT_MODEL` | `auto` | Model fallback |
 | `MODEL_PASSTHROUGH` | `curated` | `curated` / `all` / `off` |
 | `MODEL_MAP` | — | JSON alias, mis. `{"fast":"gpt-5-mini"}` |
@@ -325,6 +332,30 @@ const res = await client.chat.completions.create({
 | `LOG_LEVEL` | `info` | `debug`/`info`/`warn`/`error` |
 
 ---
+
+## Proxy (egress)
+
+Semua trafik ke ChatGPT — sentinel, conversation, upload, download — bisa keluar lewat proxy dengan rotasi otomatis.
+
+```bash
+# satu per baris: label|url atau url saja
+CHATGPT_PROXIES=jakarta|http://user:pass@10.0.0.1:8080
+                singapore|socks5://10.0.0.2:1080
+
+# atau JSON satu baris (aman untuk .env)
+CHATGPT_PROXIES=["http://user:pass@host1:port","http://user:pass@host2:port"]
+```
+
+- `PROXY_STRATEGY=round-robin` (default) atau `random`.
+- `PROXY_STICKY_ACCOUNT=true` → setiap akun selalu memakai proxy yang sama (disarankan untuk reputasi akun).
+- Proxy yang gagal masuk cooldown 30–120 detik dan dilewati otomatis.
+- Satu percakapan memakai satu proxy (sentinel + conversation + upload konsisten); request berikutnya rotasi.
+- Cek status: `GET /v1/proxies` (endpoint & kredensial tidak ditampilkan).
+- Format: `http://`, `https://`, `socks5://` (mengikuti dukungan Bun).
+- Catatan: Bun melewati proxy untuk alamat loopback (`127.0.0.1`/`localhost`), jadi uji proxy dengan host non-loopback.
+
+Kredensial proxy hanya boleh disimpan di `.env` (gitignored) atau environment, jangan di commit.
+
 
 ## Tentang "intelligent UI"
 
@@ -356,7 +387,7 @@ Hasilnya: teks tetap utuh, tag komponen hilang.
 bun test
 ```
 
-35 test: unit (parser tool, sanitizer, render transcript, auth, signed URL) + end-to-end dengan **mock backend ChatGPT** (streaming, tool call, tool result, Responses custom tool, files).
+61 test: unit (parser tool, sanitizer, render transcript, auth, SSRF guard, signed URL, proxy pool) + end-to-end dengan **mock backend ChatGPT** (streaming, tool call, tool result, Responses custom tool, files).
 
 Build check:
 
@@ -375,6 +406,7 @@ src/
   config.mjs             env + model mapping
   accounts.mjs           account pool + session hot-reload
   upstream/chatgpt.mjs   klien backend ChatGPT (streaming, upload, gambar)
+  proxy.mjs              pool proxy egress (round-robin/random/sticky)
   openai/
     tools.mjs            prompt tool + parser + sanitizer
     messages.mjs         flatten transcript (tools, images, files)
@@ -395,7 +427,8 @@ vendor/
 ## Keamanan
 
 - Token ChatGPT setara password. Jangan commit, jangan bagikan.
-- Set `API_KEY` bila server dapat diakses dari jaringan.
+- Default bind `127.0.0.1`. Set `HOST=0.0.0.0` hanya bila perlu, dan wajib set `API_KEY`.
+- `ALLOW_PRIVATE_URLS=false` memblokir SSRF ke IP privat/metadata cloud lewat URL gambar.
 - `/v1/accounts` menampilkan email dan plan; lindungi dengan `API_KEY`.
 - URL file hasil generate memakai HMAC bertanda tangan, jadi aman dibuka di browser tanpa membocorkan API key.
 - Rotasi token secara berkala; file session otomatis terbaca ulang.

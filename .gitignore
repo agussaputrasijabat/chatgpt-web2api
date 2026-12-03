@@ -1,8 +1,15 @@
 node_modules/
 .data/
 .env
-.env.local
+.env.*
+!.env.example
 session.json
+*session*.json
 *.log
 .DS_Store
 *.tmp
+*.pem
+*.key
+*secret*
+*credential*
+*.token

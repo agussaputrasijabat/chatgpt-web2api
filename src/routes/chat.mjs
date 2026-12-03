@@ -1,6 +1,7 @@
 import { Elysia } from 'elysia';
 import { readJson, createSSE, sseResponse, HttpError } from '../lib/http.mjs';
 import { chatUsage, randomId } from '../lib/usage.mjs';
+import { authenticate } from '../lib/auth.mjs';
 import { prepareTurn, executeTurn, executeWithForcedRetry } from '../openai/service.mjs';
 
 const FINGERPRINT = 'fp_chatgpt_web2api';
@@ -161,6 +162,7 @@ export function chatRoutes(ctx) {
     .post(
       '/chat/completions',
       async ({ request, set }) => {
+        authenticate(ctx, request);
         const body = await readJson(request, ctx.config.maxBodyBytes);
         validateMessages(body.messages);
 
@@ -229,6 +231,7 @@ export function chatRoutes(ctx) {
     .post(
       '/completions',
       async ({ request, set }) => {
+        authenticate(ctx, request);
         const body = await readJson(request, ctx.config.maxBodyBytes);
         const prompt = Array.isArray(body.prompt) ? body.prompt : [body.prompt ?? ''];
         if (!prompt.length) throw new HttpError('`prompt` is required', { status: 400, param: 'prompt' });
@@ -267,6 +270,8 @@ export function chatRoutes(ctx) {
             });
           };
           send('');
+          const onAbort = () => controller.abort();
+          request.signal.addEventListener('abort', onAbort, { once: true });
           void (async () => {
             try {
               const result = await executeTurn(ctx, prepared, {
@@ -281,6 +286,8 @@ export function chatRoutes(ctx) {
             } catch (error) {
               sse.data({ error: { message: error.message, type: error.type, code: error.code } });
               sse.close();
+            } finally {
+              request.signal.removeEventListener('abort', onAbort);
             }
           })();
           return sseResponse(sse);

@@ -2,6 +2,7 @@ import { Elysia } from 'elysia';
 import { readJson, createSSE, sseResponse, HttpError } from '../lib/http.mjs';
 import { responsesUsage, randomId } from '../lib/usage.mjs';
 import { prepareTurn, executeTurn, executeWithForcedRetry } from '../openai/service.mjs';
+import { authenticate } from '../lib/auth.mjs';
 
 function id(prefix, bytes = 12) {
   return `${prefix}_${randomId(bytes)}`;
@@ -345,6 +346,7 @@ export function responsesRoutes(ctx) {
   return new Elysia({ name: 'responses-routes', prefix: '/v1' }).post(
     '/responses',
     async ({ request, set }) => {
+      authenticate(ctx, request);
       const body = await readJson(request, ctx.config.maxBodyBytes);
       if (body.input == null) {
         throw new HttpError('`input` is required', { status: 400, param: 'input', code: 'invalid_input' });
