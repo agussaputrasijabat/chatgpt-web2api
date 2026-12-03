@@ -1,0 +1,102 @@
+import { resolveModel } from '../config.mjs';
+import { buildConversation } from './messages.mjs';
+import { normalizeFunctions, normalizeTools, parseToolChoice, toolsPrompt } from './tools.mjs';
+import { runCompletion } from './completion.mjs';
+
+export function prepareTurn(ctx, request) {
+  const {
+    messages,
+    model,
+    tools,
+    legacyFunctions,
+    toolChoice = 'auto',
+    parallelToolCalls = true,
+    responseFormat = null,
+    stop = [],
+  } = request;
+
+  const { functions, builtins, customNames } = normalizeTools(tools);
+  const mergedFunctions = normalizeFunctions(functions, legacyFunctions);
+
+  const choice = parseToolChoice(toolChoice);
+  const activeFunctions = !ctx.config.toolsEnabled || choice.mode === 'none' ? [] : mergedFunctions;
+
+  const toolInstructions = activeFunctions.length
+    ? toolsPrompt(activeFunctions, { toolChoice, parallelToolCalls })
+    : '';
+
+  let suffix = '';
+  if (activeFunctions.length && choice.mode === 'required') {
+    suffix =
+      'IMPORTANT: You must call at least one tool right now. Reply only with one or more <tool_call> blocks and no plain text.';
+  }
+  if (activeFunctions.length && choice.mode === 'named') {
+    suffix = `IMPORTANT: You must call the tool "${choice.name}" right now. Reply only with a <tool_call> block and no plain text.`;
+  }
+
+  const { prompt, images, attachments } = buildConversation(messages, {
+    systemPrompt: [ctx.config.extraSystemPrompt, ctx.config.responseStyle].filter(Boolean).join('\n\n'),
+    toolInstructions,
+    responseFormat,
+    maxToolResultChars: ctx.config.maxToolResultChars,
+    suffix,
+  });
+
+  return {
+    prompt,
+    images,
+    attachments,
+    functions: activeFunctions,
+    builtins,
+    customNames,
+    toolChoice,
+    parallelToolCalls,
+    stop: Array.isArray(stop) ? stop.filter(Boolean).slice(0, 4) : [],
+    model: resolveModel(model),
+    responseFormat,
+  };
+}
+
+export async function executeTurn(ctx, prepared, { signal, onText, onReasoning, onToolCall } = {}) {
+  return runCompletion({
+    pool: ctx.pool,
+    baseUrl: ctx.config.baseUrl,
+    prompt: prepared.prompt,
+    images: prepared.images,
+    attachments: prepared.attachments,
+    model: prepared.model,
+    webSearch: prepared.builtins.webSearch,
+    deepResearch: prepared.builtins.deepResearch,
+    tools: prepared.functions,
+    toolChoice: prepared.toolChoice,
+    stop: prepared.stop,
+    signal,
+    timeoutMs: ctx.config.requestTimeoutMs,
+    uploadCache: ctx.uploadCache,
+    fileStore: ctx.fileStore,
+    onText,
+    onReasoning,
+    onToolCall,
+  });
+}
+
+export function isForcedToolChoice(toolChoice) {
+  if (toolChoice === 'required' || toolChoice === 'any') return true;
+  if (!toolChoice || typeof toolChoice !== 'object') return false;
+  return Boolean(toolChoice.function?.name || toolChoice.name);
+}
+
+export async function executeWithForcedRetry(ctx, prepared, { signal, allowRetry = true } = {}) {
+  const first = await executeTurn(ctx, prepared, { signal });
+  if (!allowRetry || first.calls.length || !isForcedToolChoice(prepared.toolChoice)) return first;
+
+  ctx.log.warn('forced tool_choice produced no tool call; retrying once');
+  return executeTurn(
+    ctx,
+    {
+      ...prepared,
+      prompt: `${prepared.prompt}\n\nYour previous reply did not include a tool call. You MUST output only a <tool_call> block now, with no plain text.`,
+    },
+    { signal },
+  );
+}

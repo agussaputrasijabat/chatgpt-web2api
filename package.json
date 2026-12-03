@@ -1,0 +1,31 @@
+{
+  "name": "chatgpt-web2api",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "OpenAI-compatible API server for the ChatGPT Android backend, with full function/tool calling",
+  "engines": {
+    "bun": ">=1.3.0"
+  },
+  "scripts": {
+    "start": "bun run src/index.mjs",
+    "dev": "bun --watch src/index.mjs",
+    "test": "bun test",
+    "check": "bun build src/index.mjs --target bun --outdir /tmp/chatgpt-web2api-check"
+  },
+  "dependencies": {
+    "@elysiajs/cors": "^1.4.3",
+    "@elysiajs/openapi": "^1.4.17",
+    "elysia": "^1.4.32"
+  },
+  "keywords": [
+    "chatgpt",
+    "openai",
+    "openai-compatible",
+    "elysia",
+    "bun",
+    "tools",
+    "function-calling"
+  ],
+  "license": "MIT"
+}
