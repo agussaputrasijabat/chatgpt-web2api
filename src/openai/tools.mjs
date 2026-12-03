@@ -230,12 +230,49 @@ export function normalizeFunctions(tools, legacyFunctions) {
   return output;
 }
 
-export function toolsPrompt(functions, { toolChoice = 'auto', parallelToolCalls = true } = {}) {
+const MAX_COMPACT_SCHEMA = 160;
+
+function compactType(schema, depth = 0) {
+  if (!schema || typeof schema !== 'object') return 'any';
+  if (schema.const !== undefined) return JSON.stringify(schema.const);
+  if (Array.isArray(schema.enum) && schema.enum.length) {
+    return schema.enum.slice(0, 10).map((value) => JSON.stringify(value)).join('|');
+  }
+  if (schema.type === 'array') return `${compactType(schema.items, depth + 1)}[]`;
+  if (schema.type === 'object' || schema.properties) {
+    if (depth >= 2) return 'object';
+    const required = new Set(schema.required ?? []);
+    const properties = Object.entries(schema.properties ?? {})
+      .slice(0, 20)
+      .map(([key, value]) => `${key}${required.has(key) ? '' : '?'}: ${compactType(value, depth + 1)}`);
+    let rendered = `{${properties.join(', ')}}`;
+    if (rendered.length > MAX_COMPACT_SCHEMA) rendered = `${rendered.slice(0, MAX_COMPACT_SCHEMA)}…}`;
+    return rendered;
+  }
+  if (Array.isArray(schema.anyOf) && schema.anyOf.length) {
+    return schema.anyOf.slice(0, 3).map((value) => compactType(value, depth + 1)).join('|');
+  }
+  if (Array.isArray(schema.oneOf) && schema.oneOf.length) {
+    return schema.oneOf.slice(0, 3).map((value) => compactType(value, depth + 1)).join('|');
+  }
+  return schema.type ?? 'any';
+}
+
+function compactArgs(schema) {
+  const rendered = compactType(schema ?? { type: 'object', properties: {} });
+  return rendered.length > 500 ? `${rendered.slice(0, 500)}…` : rendered;
+}
+
+export function toolsPrompt(functions, { toolChoice = 'auto', parallelToolCalls = true, compact = false } = {}) {
   if (!functions?.length) return '';
   const choice = parseToolChoice(toolChoice);
 
   const catalog = functions
     .map(({ function: fn }) => {
+      if (compact) {
+        const description = (fn.description ?? '').replace(/\s+/g, ' ').trim().slice(0, 140);
+        return `### ${fn.name}${description ? `\n${description}` : ''}\nargs: ${compactArgs(fn.parameters)}`;
+      }
       const parameters = JSON.stringify(fn.parameters ?? { type: 'object', properties: {} });
       const description = fn.description ? `\n${fn.description}` : '';
       return `### ${fn.name}${description}\nParameters (JSON Schema): ${parameters}`;
@@ -251,6 +288,10 @@ export function toolsPrompt(functions, { toolChoice = 'auto', parallelToolCalls 
     'If no tool is needed, reply normally without any <tool_call> block.',
     'Do not mention the tool protocol or tool names to the user.',
   ];
+
+  if (compact) {
+    rules.push('Argument shapes are abbreviated: `?` marks optional fields and `T[]` means an array of T.');
+  }
 
   if (choice.mode === 'required') rules.push('You MUST call at least one tool in this response.');
   if (choice.mode === 'named') rules.push(`You MUST call the tool "${choice.name}" in this response.`);

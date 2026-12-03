@@ -171,6 +171,7 @@ export const config = {
   disableIntelligentUi: bool('DISABLE_INTELLIGENT_UI', true),
   responseStyle: env.RESPONSE_STYLE_PROMPT || (bool('DISABLE_INTELLIGENT_UI', true) ? DEFAULT_RESPONSE_STYLE : ''),
   maxToolResultChars: number('MAX_TOOL_RESULT_CHARS', 20000),
+  toolPromptMaxChars: number('TOOL_PROMPT_MAX_CHARS', 60000),
   requestTimeoutMs: number('REQUEST_TIMEOUT_MS', 300000),
   extraSystemPrompt: env.EXTRA_SYSTEM_PROMPT || '',
   dataDir: env.DATA_DIR || '.data',

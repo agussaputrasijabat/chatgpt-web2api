@@ -105,6 +105,34 @@ describe('tool parsing', () => {
     expect(merged[0].function.parameters.required).toEqual(['input']);
   });
 
+  test('compacts large tool schemas when requested', () => {
+    const complex = normalizeFunctions([
+      {
+        type: 'function',
+        function: {
+          name: 'complex',
+          description: 'x'.repeat(500),
+          parameters: {
+            type: 'object',
+            properties: {
+              command: { type: 'string', description: 'y'.repeat(500) },
+              timeout: { type: 'number' },
+              tags: { type: 'array', items: { type: 'string' }, description: 'z'.repeat(500) },
+            },
+            required: ['command'],
+          },
+        },
+      },
+    ]);
+    const full = toolsPrompt(complex, {});
+    const compact = toolsPrompt(complex, { compact: true });
+    expect(compact.length).toBeLessThan(full.length);
+    expect(compact).toContain('command: string');
+    expect(compact).toContain('timeout?: number');
+    expect(compact).toContain('tags?: string[]');
+    expect(compact).toContain('Argument shapes are abbreviated');
+  });
+
   test('renders a tool catalog and calling convention', () => {
     const prompt = toolsPrompt(functions, { toolChoice: 'required' });
     expect(prompt).toContain('get_weather');

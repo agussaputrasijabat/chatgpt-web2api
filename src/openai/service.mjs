@@ -29,9 +29,19 @@ export function prepareTurn(ctx, request) {
   const choice = parseToolChoice(toolChoice);
   const activeFunctions = !ctx.config.toolsEnabled || choice.mode === 'none' ? [] : mergedFunctions;
 
-  const toolInstructions = activeFunctions.length
-    ? toolsPrompt(activeFunctions, { toolChoice, parallelToolCalls })
-    : '';
+  let toolInstructions = '';
+  if (activeFunctions.length) {
+    const full = toolsPrompt(activeFunctions, { toolChoice, parallelToolCalls });
+    const maxChars = ctx.config.toolPromptMaxChars ?? 60000;
+    if (full.length > maxChars) {
+      toolInstructions = toolsPrompt(activeFunctions, { toolChoice, parallelToolCalls, compact: true });
+      ctx.log?.warn?.(
+        `tool catalog too large (${full.length} chars > ${maxChars}); using compact schemas (${toolInstructions.length} chars)`,
+      );
+    } else {
+      toolInstructions = full;
+    }
+  }
 
   let suffix = '';
   if (activeFunctions.length && choice.mode === 'required') {
