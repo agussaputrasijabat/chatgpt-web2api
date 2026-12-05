@@ -111,6 +111,8 @@ CHATGPT_ACCOUNTS=main|eyJ...|3ba60ac5-...
 | `GET` | `/v1/accounts` | Status akun & plan |
 | `GET` | `/v1/proxies` | Status proxy egress (endpoint & kredensial disembunyikan) |
 | `GET` | `/health` | Health check |
+| `GET` | `/api-docs` | Dokumentasi API publik (HTML) |
+| `GET` | `/api-docs.md` | Dokumentasi API publik (Markdown) |
 | `GET` | `/docs` | Dokumentasi OpenAPI (Scalar) |
 
 ---

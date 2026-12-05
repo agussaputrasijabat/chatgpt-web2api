@@ -8,6 +8,7 @@ import { imagesRoutes } from './routes/images.mjs';
 import { filesRoutes } from './routes/files.mjs';
 import { modelsRoutes } from './routes/models.mjs';
 import { healthRoutes } from './routes/health.mjs';
+import { docsRoutes } from './routes/docs.mjs';
 
 function corsOrigin(config) {
   if (config.corsOrigin === '*') return true;
@@ -74,7 +75,7 @@ function landingPage(ctx) {
   <h1>chatgpt-web2api</h1>
   <p class="sub">OpenAI-compatible gateway to the ChatGPT Android backend · <span class="pill">${mode}</span></p>
   <table>${rows}</table>
-  <p class="note">Docs: <a href="/docs">/docs</a> · OpenAPI JSON: <a href="/openapi/json">/openapi/json</a></p>
+  <p class="note">API guide: <a href="/api-docs">/api-docs</a> · OpenAPI UI: <a href="/docs">/docs</a> · OpenAPI JSON: <a href="/openapi/json">/openapi/json</a></p>
   <pre>curl http://localhost:${ctx.config.port}/v1/chat/completions \\
   -H 'content-type: application/json' \\
   -d '{"model":"auto","messages":[{"role":"user","content":"hello"}]}'</pre>
@@ -120,7 +121,7 @@ export function createApp(ctx) {
       if (started == null) return;
       timings.delete(request);
       const path = new URL(request.url).pathname;
-      if (path === '/health' || path === '/' || path.startsWith('/docs')) return;
+      if (path === '/health' || path === '/' || path.startsWith('/docs') || path.startsWith('/api-docs')) return;
       const status = Number(set.status) || 200;
       ctx.log.info(`${request.method} ${path} ${status} ${Math.round(performance.now() - started)}ms`);
     })
@@ -161,6 +162,7 @@ export function createApp(ctx) {
         endpoints: ENDPOINTS.map(([method, path, description]) => ({ method, path, description })),
       };
     })
+    .use(docsRoutes(ctx))
     .use(healthRoutes(ctx))
     .use(modelsRoutes(ctx))
     .use(chatRoutes(ctx))
