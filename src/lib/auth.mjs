@@ -8,9 +8,10 @@ function safeEqual(a, b) {
   return crypto.timingSafeEqual(left, right);
 }
 
+/** Returns the API key the client used, or an empty string when the server asks for none. */
 export function authenticate(ctx, request) {
   const keys = ctx.config.apiKeys;
-  if (!keys?.length) return;
+  if (!keys?.length) return '';
 
   const header = request.headers.get('authorization') ?? '';
   const bearer = header.toLowerCase().startsWith('bearer ') ? header.slice(7).trim() : '';
@@ -20,4 +21,5 @@ export function authenticate(ctx, request) {
   if (!provided || !keys.some((key) => safeEqual(key, provided))) {
     throw new HttpError('Invalid or missing API key', { status: 401, code: 'invalid_api_key' });
   }
+  return provided;
 }

@@ -11,7 +11,7 @@ const VERSION = '1.2026.307';
 const uuid = () => crypto.randomUUID();
 
 export class UpstreamError extends Error {
-  constructor(message, { status = 502, code = 'upstream_error', retryable = false, retryAfterMs = null, detail = null } = {}) {
+  constructor(message, { status = 502, code = 'upstream_error', retryable = false, retryAfterMs = null, detail = null, request = null } = {}) {
     super(message);
     this.name = 'UpstreamError';
     this.status = status;
@@ -19,6 +19,7 @@ export class UpstreamError extends Error {
     this.retryable = retryable;
     this.retryAfterMs = retryAfterMs;
     this.detail = detail;
+    this.request = request;
   }
 }
 
@@ -106,6 +107,7 @@ async function httpError(res, label) {
     retryable: [401, 403, 408, 409, 429].includes(res.status) || res.status >= 500,
     retryAfterMs: Number.isFinite(retryAfter) ? retryAfter * 1000 : null,
     detail: text.slice(0, 4000) || null,
+    request: label,
   });
 }
 

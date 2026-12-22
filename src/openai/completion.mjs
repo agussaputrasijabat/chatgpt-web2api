@@ -67,6 +67,21 @@ function shouldPenalizeProxy(error) {
   return true;
 }
 
+/** ChatGPT no longer has the conversation, or not on an account that can answer now. */
+export class ConversationLostError extends HttpError {
+  constructor() {
+    super('The ChatGPT conversation cannot be continued', { status: 502, code: 'conversation_lost' });
+  }
+}
+
+function isConversationLost(error, accountCount) {
+  if (!(error instanceof UpstreamError)) return false;
+  // Not for uploads and the like, which a new conversation would not help.
+  if (error.request === 'conversation' && [400, 404, 410, 413, 422].includes(error.status)) return true;
+  if (/conversation.{0,30}(not.?found|does not exist)|can.?t load conversation/i.test(error.message)) return true;
+  return accountCount > 1 && [401, 403, 429].includes(error.status);
+}
+
 export function normalizeError(error) {
   if (error instanceof HttpError) return error;
   if (error?.name === 'TimeoutError' || error?.code === 'ETIMEDOUT') {
@@ -379,6 +394,7 @@ export async function runCompletion(options) {
     thinkingEffort = null,
     conversationId = null,
     parentMessageId = null,
+    conversationAccountId = null,
     signal,
     timeoutMs = 300000,
     onText,
@@ -401,8 +417,12 @@ export async function runCompletion(options) {
   const triedProxies = new Set();
   let lastError = null;
 
+  // A conversation exists only on the account it was started with.
+  const owner = conversationId && conversationAccountId ? pool.find(conversationAccountId) : null;
+  if (conversationId && conversationAccountId && !owner) throw new ConversationLostError();
+
   for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
-    const account = pool.pick(accountCount > 1 ? triedAccounts : new Set());
+    const account = owner ?? pool.pick(accountCount > 1 ? triedAccounts : new Set());
     if (accountCount > 1 && !account) break;
     if (account && accountCount > 1) triedAccounts.add(account.id);
 
@@ -528,6 +548,7 @@ export async function runCompletion(options) {
       }
       if (account && shouldPenalizeAccount(error)) pool.penalize(account, cooldownFor(error));
       if (proxy && shouldPenalizeProxy(error)) proxyPool.penalize(proxy, proxyCooldownFor(error));
+      if (conversationId && !emitted && isConversationLost(error, accountCount)) throw new ConversationLostError();
       if (!emitted && isRetryable(error) && attempt < maxAttempts - 1) {
         lastError = error;
         continue;

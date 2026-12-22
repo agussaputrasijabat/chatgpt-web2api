@@ -114,6 +114,10 @@ export class AccountPool {
     return this.list().length;
   }
 
+  find(id) {
+    return this.list().find((account) => account.id === id) ?? null;
+  }
+
   pick(exclude = new Set()) {
     const accounts = this.list();
     if (!accounts.length) return null;

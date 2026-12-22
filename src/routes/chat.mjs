@@ -3,7 +3,9 @@ import { readJson, createSSE, sseResponse, HttpError } from '../lib/http.mjs';
 import { chatUsage, randomId } from '../lib/usage.mjs';
 import { authenticate } from '../lib/auth.mjs';
 import { prepareTurn, executeTurn, executeWithForcedRetry } from '../openai/service.mjs';
+import { ConversationLostError } from '../openai/completion.mjs';
 import { threadKey, matchConversation, fingerprintMessage } from '../openai/conversations.mjs';
+import { rememberAnswer, resumeSession, sessionKey, takeConversationId } from '../openai/sessions.mjs';
 
 const FINGERPRINT = 'fp_chatgpt_web2api';
 
@@ -141,19 +143,87 @@ function assistantHistoryMessage(result) {
   };
 }
 
-function rememberConversation(ctx, key, messages, result, reuse) {
-  if (!key || !ctx.config.conversationReuse) return;
-  if (!result.conversationId || !result.parentMessageId) return;
-  const assistant = assistantHistoryMessage(result);
-  ctx.conversations.set(key, {
-    conversationId: result.conversationId,
-    parentMessageId: result.parentMessageId,
-    hashes: [...messages, assistant].map(fingerprintMessage),
-  });
-  ctx.log?.info?.(`conversation ${reuse ? 'reuse' : 'new'} key=${key.slice(0, 8)} id=${result.conversationId}`);
+/**
+ * What this request continues in ChatGPT, if anything. Clients that name their conversation stay in
+ * it. For the others it is recognised by a history that starts exactly like the last request.
+ */
+function openThread(ctx, messages, { id, apiKey, user }) {
+  if (!ctx.config.conversationReuse) return { key: '', resume: null, remember() {} };
+
+  if (id) {
+    const key = sessionKey(id, apiKey);
+    const entry = ctx.sessions.get(key);
+    const resume = entry ? resumeSession(entry, messages) : null;
+    return {
+      key,
+      resume: resume && { ...resume, repeatInstructions: true },
+      remember: (answer, target) => ctx.sessions.set(key, rememberAnswer(ctx.sessions.get(key), messages, answer, target)),
+    };
+  }
+
+  const key = threadKey(messages, { user });
+  const entry = ctx.conversations.get(key);
+  const match = entry ? matchConversation(entry, messages) : null;
+  return {
+    key,
+    resume: match && {
+      conversationId: entry.conversationId,
+      parentMessageId: entry.parentMessageId,
+      accountId: entry.accountId,
+      delta: match.delta,
+    },
+    remember: (answer, target) =>
+      ctx.conversations.set(key, { ...target, hashes: [...messages, answer].map(fingerprintMessage) }),
+  };
 }
 
-function buildChatResponse(result, meta, prompt, model) {
+/** Only the new part when the thread can be continued, otherwise the whole history. */
+function planTurn(ctx, { resume }, request) {
+  const prepared = prepareTurn(ctx, {
+    ...request,
+    deltaMessages: resume?.delta ?? null,
+    updatedResults: resume?.updates,
+    repeatInstructions: resume?.repeatInstructions,
+  });
+  return {
+    prepared,
+    target:
+      resume && prepared.usedDelta
+        ? {
+            conversationId: resume.conversationId,
+            parentMessageId: resume.parentMessageId,
+            conversationAccountId: resume.accountId ?? null,
+          }
+        : null,
+  };
+}
+
+/** Falls back to a new conversation with the whole history when ChatGPT lost the old one. */
+async function runTurn(ctx, thread, request, plan, execute) {
+  let { prepared, target } = plan;
+  let result;
+  try {
+    result = await execute(prepared, target ?? {});
+  } catch (error) {
+    if (!(error instanceof ConversationLostError)) throw error;
+    ctx.log?.warn?.(`conversation lost key=${thread.key.slice(0, 8)} id=${target.conversationId}; starting a new one`);
+    target = null;
+    prepared = prepareTurn(ctx, request);
+    result = await execute(prepared, {});
+  }
+
+  if (thread.key && result.conversationId && result.parentMessageId) {
+    thread.remember(assistantHistoryMessage(result), {
+      conversationId: result.conversationId,
+      parentMessageId: result.parentMessageId,
+      accountId: result.account?.id ?? null,
+    });
+    ctx.log?.info?.(`conversation ${target ? 'reuse' : 'new'} key=${thread.key.slice(0, 8)} id=${result.conversationId}`);
+  }
+  return { result, usage: chatUsage(prepared.prompt, `${result.text}${result.reasoning}`) };
+}
+
+function buildChatResponse(result, meta, usage) {
   const finishReason = result.calls.length ? 'tool_calls' : 'stop';
   const toolCalls = result.calls.map((call) => ({
     id: call.id,
@@ -179,10 +249,10 @@ function buildChatResponse(result, meta, prompt, model) {
     id: meta.id,
     object: 'chat.completion',
     created: meta.created,
-    model,
+    model: meta.model,
     system_fingerprint: FINGERPRINT,
     choices: [{ index: 0, message, logprobs: null, finish_reason: finishReason }],
-    usage: chatUsage(prompt, `${result.text}${result.reasoning}`),
+    usage,
   };
 }
 
@@ -191,20 +261,18 @@ export function chatRoutes(ctx) {
     .post(
       '/chat/completions',
       async ({ request, set }) => {
-        authenticate(ctx, request);
+        const apiKey = authenticate(ctx, request);
         const body = await readJson(request, ctx.config.maxBodyBytes);
         validateMessages(body.messages);
 
-        const threadUser =
-          body.user ?? body.metadata?.session_id ?? request.headers.get('x-session-id') ?? '';
-        const key = ctx.config.conversationReuse
-          ? threadKey(body.messages, { user: String(threadUser || '') })
-          : null;
-        const entry = key ? ctx.conversations.get(key) : null;
-        const match = entry ? matchConversation(entry, body.messages) : null;
-
-        const prepared = prepareTurn(ctx, {
-          messages: body.messages,
+        const { id: conversationId, messages } = takeConversationId(body.messages);
+        const thread = openThread(ctx, messages, {
+          id: conversationId,
+          apiKey,
+          user: String(body.user ?? body.metadata?.session_id ?? request.headers.get('x-session-id') ?? ''),
+        });
+        const turn = {
+          messages,
           model: body.model,
           tools: body.tools,
           legacyFunctions: body.functions,
@@ -214,16 +282,12 @@ export function chatRoutes(ctx) {
           stop: parseStop(body.stop),
           reasoningEffort: body.reasoning_effort,
           thinkingEffort: body.thinking_effort,
-          deltaMessages: match?.delta ?? null,
-        });
-
-        const reuse = Boolean(match?.delta && prepared.usedDelta);
-        const conversationId = reuse ? entry.conversationId : null;
-        const parentMessageId = reuse ? entry.parentMessageId : null;
+        };
+        const plan = planTurn(ctx, thread, turn);
 
         const id = `chatcmpl-${randomId(12)}`;
         const created = Math.floor(Date.now() / 1000);
-        const meta = { id, created, model: prepared.model };
+        const meta = { id, created, model: plan.prepared.model };
         set.headers['x-request-id'] = id;
 
         if (body.stream === true) {
@@ -239,18 +303,18 @@ export function chatRoutes(ctx) {
 
           void (async () => {
             try {
-              const result = await executeTurn(ctx, prepared, {
-                signal: controller.signal,
-                conversationId,
-                parentMessageId,
-                onText: (delta) => writer.text(delta),
-                onReasoning: (delta) => writer.reasoning(delta),
-                onToolCall: (call, index) => writer.toolCall(call, index),
-              });
-              rememberConversation(ctx, key, body.messages, result, reuse);
+              const { result, usage } = await runTurn(ctx, thread, turn, plan, (prepared, target) =>
+                executeTurn(ctx, prepared, {
+                  ...target,
+                  signal: controller.signal,
+                  onText: (delta) => writer.text(delta),
+                  onReasoning: (delta) => writer.reasoning(delta),
+                  onToolCall: (call, index) => writer.toolCall(call, index),
+                }),
+              );
               writer.finish(
                 result.calls.length ? 'tool_calls' : 'stop',
-                chatUsage(prepared.prompt, `${result.text}${result.reasoning}`),
+                usage,
                 includeUsage,
                 (result.sources ?? []).map((url) => ({
                   type: 'url_citation',
@@ -267,13 +331,10 @@ export function chatRoutes(ctx) {
           return sseResponse(sse);
         }
 
-        const result = await executeWithForcedRetry(ctx, prepared, {
-          signal: request.signal,
-          conversationId,
-          parentMessageId,
-        });
-        rememberConversation(ctx, key, body.messages, result, reuse);
-        return buildChatResponse(result, meta, prepared.prompt, prepared.model);
+        const { result, usage } = await runTurn(ctx, thread, turn, plan, (prepared, target) =>
+          executeWithForcedRetry(ctx, prepared, { ...target, signal: request.signal }),
+        );
+        return buildChatResponse(result, meta, usage);
       },
       {
         parse: 'none',

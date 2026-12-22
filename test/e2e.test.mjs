@@ -15,6 +15,7 @@ let lastPrompt = '';
 let lastRequestBody = null;
 let lastAssistantMessageId = null;
 let lastConversationId = null;
+const goneConversations = new Set();
 let proxyA;
 let proxyB;
 let lan = null;
@@ -190,6 +191,9 @@ beforeAll(async () => {
         const message = body.messages?.[0];
         const prompt = (message?.content?.parts ?? []).filter((part) => typeof part === 'string').join('');
         lastPrompt = prompt;
+        if (goneConversations.has(body.conversation_id)) {
+          return Response.json({ detail: { code: 'conversation_not_found' } }, { status: 404 });
+        }
         return conversationStream(body, prompt);
       }
       return new Response('not found', { status: 404 });
@@ -515,6 +519,69 @@ describe('server', () => {
     expect(lastRequestBody.conversation_id).toBe(conversationId);
     expect(lastRequestBody.parent_message_id).toBe(parentId);
     expect(lastPrompt).toBe('reuse-thread-second');
+  });
+
+  test('brings the tools along with the next message of the same thread', async () => {
+    const messages = [{ role: 'user', content: 'tools-thread-first' }];
+    const first = await (await post('/v1/chat/completions', { model: 'auto', tools: [weatherTool], messages })).json();
+    const conversationId = lastConversationId;
+    messages.push(first.choices[0].message, { role: 'user', content: 'tools-thread-second' });
+    await (await post('/v1/chat/completions', { model: 'auto', tools: [weatherTool], messages })).json();
+
+    expect(lastRequestBody.conversation_id).toBe(conversationId);
+    expect(lastPrompt).toContain('get_weather');
+    expect(lastPrompt).toContain('tools-thread-second');
+    expect(lastPrompt).not.toContain('tools-thread-first');
+  });
+
+  describe('a conversation the client names', () => {
+    const systemFor = (id, rules = 'Rules') => ({ role: 'system', content: `${rules}\n\n<conversation_id>${id}</conversation_id>` });
+    const ask = async (messages, extra = {}) =>
+      (await post('/v1/chat/completions', { model: 'auto', tools: [weatherTool], messages, ...extra })).json();
+
+    test('stays one conversation when its history changes', async () => {
+      const id = 'ses_e2e_changing_history';
+      const question = { role: 'user', content: 'Call the tool' };
+      const { choices } = await ask([systemFor(id), question]);
+      const conversationId = lastConversationId;
+      expect(lastRequestBody.conversation_id).toBeNull();
+      expect(lastPrompt).not.toContain('conversation_id');
+
+      const call = choices[0].message;
+      const result = (content) => ({ role: 'tool', tool_call_id: call.tool_calls[0].id, content });
+      const answer = (await ask([systemFor(id), question, call, result('pending')])).choices[0].message;
+      expect(lastRequestBody.conversation_id).toBe(conversationId);
+      expect(lastPrompt).not.toContain('Rules');
+
+      const parentId = lastAssistantMessageId;
+      await ask([systemFor(id, 'New rules'), question, call, result('saved'), answer, { role: 'user', content: 'next question' }]);
+      expect(lastRequestBody.conversation_id).toBe(conversationId);
+      expect(lastRequestBody.parent_message_id).toBe(parentId);
+      for (const part of ['New rules', 'get_weather', 'saved', 'next question']) expect(lastPrompt).toContain(part);
+      expect(lastPrompt).not.toContain('Call the tool');
+    });
+
+    test('starts over with the whole history when ChatGPT lost it', async () => {
+      const id = 'ses_e2e_lost_conversation';
+      const question = { role: 'user', content: 'before it was lost' };
+      const answer = (await ask([systemFor(id), question])).choices[0].message;
+      const lost = lastConversationId;
+      goneConversations.add(lost);
+
+      const messages = [systemFor(id), question, answer, { role: 'user', content: 'after it was lost' }];
+      const response = await post('/v1/chat/completions', { model: 'auto', messages, stream: true });
+      expect(await response.text()).toContain('Hello from mock.');
+      expect(lastRequestBody.conversation_id).toBeNull();
+      expect(lastPrompt).toContain('before it was lost');
+      expect(lastConversationId).not.toBe(lost);
+    });
+
+    test('is kept on disk without its text', () => {
+      const saved = fs.readFileSync(path.join(dataDir, 'conversations.json'), 'utf8');
+      expect(Object.keys(JSON.parse(saved)).length).toBe(2);
+      expect(saved).not.toContain('ses_e2e_lost_conversation');
+      expect(saved).not.toContain('before it was lost');
+    });
   });
 
   test('rejects unknown routes with an OpenAI error object', async () => {

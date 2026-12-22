@@ -44,6 +44,8 @@ export function prepareTurn(ctx, request) {
     responseFormat = null,
     stop = [],
     deltaMessages = null,
+    updatedResults = [],
+    repeatInstructions = null,
   } = request;
 
   const { functions, builtins, customNames } = normalizeTools(tools);
@@ -88,29 +90,32 @@ export function prepareTurn(ctx, request) {
     request.thinkingEffort ??
     (request.reasoningEffort && resolvedModel.endsWith('-thinking') ? request.reasoningEffort : null);
 
-  const build = (history) =>
-    buildConversation(history, {
-      systemPrompt: [ctx.config.extraSystemPrompt, ctx.config.responseStyle].filter(Boolean).join('\n\n'),
-      toolInstructions,
-      responseFormat,
-      maxToolResultChars: ctx.config.maxToolResultChars,
-      suffix,
-    });
+  const promptOptions = {
+    systemPrompt: [ctx.config.extraSystemPrompt, ctx.config.responseStyle].filter(Boolean).join('\n\n'),
+    toolInstructions,
+    responseFormat,
+    maxToolResultChars: ctx.config.maxToolResultChars,
+    suffix,
+  };
+  const maxPromptChars = ctx.config.maxPromptChars ?? 170000;
+  const build = (history) => buildConversation(history, promptOptions);
 
   let conversation = null;
   let usedDelta = false;
   if (deltaMessages?.length) {
-    const delta = buildDeltaConversation(deltaMessages, messages, {
-      maxToolResultChars: ctx.config.maxToolResultChars,
-    });
-    if (delta.prompt) {
+    const buildDelta = (repeat) =>
+      buildDeltaConversation(deltaMessages, messages, { ...promptOptions, repeatInstructions: repeat, updates: updatedResults });
+    // Without the tools at hand the model tells the user it cannot do what it did a moment ago.
+    let delta = buildDelta(repeatInstructions ?? activeFunctions.length > 0);
+    if (delta.prompt.length > maxPromptChars) delta = buildDelta(false);
+    if (delta.prompt && delta.prompt.length <= maxPromptChars) {
       conversation = delta;
       usedDelta = true;
     }
   }
 
   if (!conversation) {
-    const trimmed = trimToBudget(messages, build, ctx.config.maxPromptChars ?? 170000);
+    const trimmed = trimToBudget(messages, build, maxPromptChars);
     if (trimmed.dropped) ctx.log?.info?.(`prompt budget: dropped ${trimmed.dropped} oldest turn(s)`);
     conversation = trimmed.result;
   }
@@ -134,7 +139,7 @@ export function prepareTurn(ctx, request) {
   };
 }
 
-export async function executeTurn(ctx, prepared, { signal, onText, onReasoning, onToolCall, timeoutMs, conversationId = null, parentMessageId = null } = {}) {
+export async function executeTurn(ctx, prepared, { signal, onText, onReasoning, onToolCall, timeoutMs, conversationId = null, parentMessageId = null, conversationAccountId = null } = {}) {
   return runCompletion({
     pool: ctx.pool,
     baseUrl: ctx.config.baseUrl,
@@ -150,6 +155,7 @@ export async function executeTurn(ctx, prepared, { signal, onText, onReasoning, 
     thinkingEffort: prepared.thinkingEffort,
     conversationId,
     parentMessageId,
+    conversationAccountId,
     signal,
     timeoutMs: timeoutMs ?? ctx.config.requestTimeoutMs,
     uploadCache: ctx.uploadCache,
@@ -172,10 +178,10 @@ export function isForcedToolChoice(toolChoice) {
 export async function executeWithForcedRetry(
   ctx,
   prepared,
-  { signal, allowRetry = true, conversationId = null, parentMessageId = null } = {},
+  { signal, allowRetry = true, conversationId = null, parentMessageId = null, conversationAccountId = null } = {},
 ) {
   const started = Date.now();
-  const first = await executeTurn(ctx, prepared, { signal, conversationId, parentMessageId });
+  const first = await executeTurn(ctx, prepared, { signal, conversationId, parentMessageId, conversationAccountId });
   if (!allowRetry || conversationId || first.calls.length || !isForcedToolChoice(prepared.toolChoice)) return first;
 
   const remaining = Math.max(5000, (ctx.config.requestTimeoutMs ?? 300000) - (Date.now() - started));

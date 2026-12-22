@@ -176,6 +176,7 @@ export const config = {
   conversationReuse: bool('CONVERSATION_REUSE', true),
   conversationTtlMs: number('CONVERSATION_TTL_MS', 3600000),
   conversationMax: number('CONVERSATION_MAX', 500),
+  sessionTtlMs: number('CONVERSATION_SESSION_TTL_MS', 90 * 86_400_000),
   requestTimeoutMs: number('REQUEST_TIMEOUT_MS', 300000),
   extraSystemPrompt: env.EXTRA_SYSTEM_PROMPT || '',
   dataDir: env.DATA_DIR || '.data',

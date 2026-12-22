@@ -271,8 +271,10 @@ function buildDoc(origin) {
           {
             list: [
               'Server menyimpan mapping thread → `conversation_id` + `parent_message_id`, lalu turn berikutnya hanya mengirim pesan baru.',
-              'Kunci thread diambil dari `user`, `metadata.session_id`, header `x-session-id`, atau hash system prompt + pesan user pertama.',
-              'TTL default 1 jam (`CONVERSATION_TTL_MS`), maks 500 thread, in-memory. Matikan dengan `CONVERSATION_REUSE=false`.',
+              'Cara paling pasti: tulis `<conversation_id>nomor-unik</conversation_id>` di system message (16 sampai 128 karakter). Semua pesan dengan nomor itu masuk ke satu percakapan ChatGPT, juga setelah riwayatnya berubah atau server restart. Barisnya dihapus sebelum dikirim ke model.',
+              'Tanpa nomor itu, thread dikenali dari `user`, `metadata.session_id`, atau header `x-session-id`, digabung hash system prompt + pesan user pertama, dan riwayatnya harus sama persis. Diingat 1 jam (`CONVERSATION_TTL_MS`).',
+              'System prompt dan daftar tool dikirim lagi bersama setiap pesan user baru kalau request membawa tool.',
+              'Kalau percakapannya sudah dihapus di ChatGPT, server membuat yang baru dengan riwayat lengkap. Matikan reuse dengan `CONVERSATION_REUSE=false`.',
               'Untuk memisahkan dua thread dengan prompt pertama identik, kirim `user` atau `x-session-id` berbeda.',
             ],
           },

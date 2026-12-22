@@ -202,24 +202,37 @@ Effort seperti picker ChatGPT:
 
 Tanpa reuse, setiap request membuat percakapan baru di ChatGPT. Server sekarang menyimpan mapping thread → `conversation_id` + `parent_message_id` yang dikembalikan backend, lalu request berikutnya mengirim **hanya pesan baru** ke percakapan yang sama.
 
-- Thread diidentifikasi dari `user` (body), `metadata.session_id`, header `x-session-id`, atau hash system prompt + pesan user pertama.
-- Berlaku untuk `/v1/chat/completions` (termasuk tool loop); `parent_message_id` diperbarui setiap turn.
-- TTL default 1 jam (`CONVERSATION_TTL_MS`), maks 500 thread (`CONVERSATION_MAX`), in-memory (restart = sesi baru).
-- Matikan dengan `CONVERSATION_REUSE=false`.
-- Client yang mengirim ulang riwayat lengkap (seperti OpenCode) otomatis memakai delta. Client yang tidak mengirim ulang pesan assistant akan membuat percakapan baru.
-- Untuk memisahkan dua thread dengan prompt pertama identik, kirim `user` atau `x-session-id` yang berbeda.
+### Client menyebut nomor percakapannya (disarankan)
 
-Efek samping yang diinginkan: sidebar ChatGPT tidak lagi penuh satu percakapan per request, dan prompt turn lanjutan jauh lebih kecil (tidak mengirim ulang seluruh transkrip + katalog tools).
+Tulis nomor percakapan di system message:
 
-## Streaming
-
-```bash
-curl -N http://127.0.0.1:8787/v1/chat/completions \
-  -H 'content-type: application/json' \
-  -d '{"model":"auto","stream":true,"messages":[{"role":"user","content":"hitung 1-5"}]}'
+```
+<conversation_id>ses_4f1c0a7be2d94c11</conversation_id>
 ```
 
-`stream_options: {"include_usage": true}` menambahkan chunk usage di akhir.
+Nomornya 16 sampai 128 karakter (huruf, angka, `_`, `-`), unik per percakapan. Buat acak dan perlakukan seperti rahasia, karena siapa pun yang memakai API key yang sama dan tahu nomornya bisa melanjutkan percakapan itu. Gateway menghapus baris ini sebelum prompt dikirim. Penandanya ada di prompt karena router di tengah jalan bisa membuang header dan field body.
+
+Selama nomornya sama, semua pesan masuk ke satu percakapan ChatGPT, juga kalau:
+
+- hasil tool lama berubah. Isi barunya ikut dikirim.
+- pesan lama tidak dikirim lagi, atau system prompt berubah.
+- ada jawaban dari model lain di antaranya. Jawaban itu ikut dikirim.
+- client meminta jawaban ulang. ChatGPT mencabang dari pesan yang tepat.
+- gateway restart. Pasangan nomor dan percakapan disimpan di `DATA_DIR/conversations.json` selama 90 hari (`CONVERSATION_SESSION_TTL_MS`), tanpa nomor asli dan tanpa isi pesan.
+
+### Client tanpa nomor percakapan
+
+- Thread dikenali dari `user` (body), `metadata.session_id`, atau header `x-session-id`, digabung dengan hash system prompt dan pesan user pertama. Riwayatnya harus sama persis dengan request sebelumnya. Kalau tidak, dibuat percakapan baru.
+- Untuk memisahkan dua thread dengan prompt pertama identik, kirim `user` atau `x-session-id` yang berbeda.
+- Ingatannya 1 jam (`CONVERSATION_TTL_MS`) dan hilang saat restart.
+
+### Berlaku untuk keduanya
+
+- Hanya untuk `/v1/chat/completions`, termasuk tool loop. Maksimal 500 percakapan diingat (`CONVERSATION_MAX`).
+- System prompt dan daftar tool dikirim lagi bersama setiap pesan user baru kalau request membawa tool. Tanpa itu, model mengaku tidak punya akses ke tool. Hasil tool dikirim tanpa pengulangan.
+- Kalau percakapannya sudah tidak ada di ChatGPT, gateway membuat yang baru dengan riwayat lengkap. Meminta ulang jawaban pertama juga membuat percakapan baru.
+- Percakapan selalu dilanjutkan dengan akun yang memulainya.
+- Matikan dengan `CONVERSATION_REUSE=false`.
 
 ---
 
@@ -428,7 +441,7 @@ Hasilnya: teks tetap utuh, tag komponen hilang.
 bun test
 ```
 
-79 test: unit (parser tool, sanitizer, render transcript, auth, SSRF guard, signed URL, proxy pool, katalog model, reuse conversation) + end-to-end dengan **mock backend ChatGPT** (streaming, tool call, tool result, Responses custom tool, files).
+106 test: unit (parser tool, sanitizer, render transcript, auth, SSRF guard, signed URL, proxy pool, katalog model, reuse conversation) + end-to-end dengan **mock backend ChatGPT** (streaming, tool call, tool result, Responses custom tool, files).
 
 Build check:
 

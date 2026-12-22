@@ -142,8 +142,21 @@ function joinBlocks(...blocks) {
   return blocks.filter((block) => typeof block === 'string' && block.trim()).join('\n\n');
 }
 
+function buildPreamble(messages, { systemPrompt = '', toolInstructions = '', responseFormat = null } = {}) {
+  const system = (messages ?? [])
+    .filter((message) => normalizeRole(message?.role) === 'system')
+    .map((message) => contentToText(message.content))
+    .filter((text) => text.trim());
+  return joinBlocks(system.join('\n\n'), systemPrompt, toolInstructions, responseFormatPrompt(responseFormat));
+}
+
+/**
+ * Only what is new since the last answer. With `repeatInstructions`, a new user message brings the
+ * system prompt and the tools along again, because ChatGPT loses sight of them in a long
+ * conversation. Results of tool calls follow right behind them and need no repeat.
+ */
 export function buildDeltaConversation(deltaMessages, historyMessages, options = {}) {
-  const { maxToolResultChars = 20000 } = options;
+  const { maxToolResultChars = 20000, repeatInstructions = false, updates = [], suffix = '' } = options;
   const images = [];
   const attachments = [];
   const ctx = { images, attachments, imageCount: 0 };
@@ -172,10 +185,28 @@ export function buildDeltaConversation(deltaMessages, historyMessages, options =
           maxToolResultChars,
         ),
       );
+    } else if (role === 'assistant') {
+      // Another model answered in between, so ChatGPT has not seen this.
+      const text = joinBlocks(contentToText(message.content), renderToolCalls(message.tool_calls));
+      if (text) blocks.push(`[assistant]\n${text}`);
     }
   }
 
-  return { prompt: blocks.join('\n\n').trim(), images, attachments };
+  const asks = deltaMessages.some((message) => ['user', 'tool'].includes(normalizeRole(message?.role)));
+  if (!asks || !blocks.length) return { prompt: '', images, attachments };
+
+  const changed = updates.map((message) =>
+    renderToolResult({ content: message.content, toolCallId: message.tool_call_id, name: message.name }, nameByCallId, maxToolResultChars),
+  );
+  const repeats = repeatInstructions && deltaMessages.some((message) => normalizeRole(message?.role) === 'user');
+  const prompt = joinBlocks(
+    repeats ? buildPreamble(historyMessages, options) : '',
+    changed.length ? `# Earlier tool results that have changed since\n\n${changed.join('\n\n')}` : '',
+    repeats || changed.length ? '# New in this conversation' : '',
+    ...blocks,
+    suffix,
+  );
+  return { prompt, images, attachments };
 }
 
 export function buildConversation(messages, options = {}) {
@@ -187,7 +218,6 @@ export function buildConversation(messages, options = {}) {
     suffix = '',
   } = options;
 
-  const systemBlocks = [];
   const turns = [];
   const images = [];
   const attachments = [];
@@ -209,12 +239,6 @@ export function buildConversation(messages, options = {}) {
   for (const message of messages ?? []) {
     if (!message || typeof message !== 'object') continue;
     const role = normalizeRole(message.role);
-
-    if (role === 'system') {
-      const text = contentToText(message.content);
-      if (text.trim()) systemBlocks.push(text);
-      continue;
-    }
 
     if (role === 'user') {
       const text = renderUserContent(message.content, ctx);
@@ -242,7 +266,7 @@ export function buildConversation(messages, options = {}) {
   }
 
   const last = turns[turns.length - 1];
-  const preamble = joinBlocks(systemBlocks.join('\n\n'), systemPrompt, toolInstructions, responseFormatPrompt(responseFormat));
+  const preamble = buildPreamble(messages, { systemPrompt, toolInstructions, responseFormat });
 
   if (turns.length === 1 && turns[0].role === 'user') {
     return {
